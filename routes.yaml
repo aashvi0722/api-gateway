@@ -1,0 +1,5 @@
+routes:
+  - prefix: /api/v1/users
+    target: http://localhost:8081
+  - prefix: /api/v1/orders 
+    target: http://localhost:8082
