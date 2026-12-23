@@ -30,9 +30,9 @@ func NewFailover(shared, local Limiter, policy FailurePolicy, b *breaker.Breaker
 	return &Failover{shared: shared, local: local, policy: policy, breaker: b}
 }
 
-func (f *Failover) Allow(ctx context.Context, key string) (Decision, error) {
+func (f *Failover) Allow(ctx context.Context, key string, limit Limit) (Decision, error) {
 	if done, err := f.breaker.Acquire(); err == nil {
-		decision, err := f.shared.Allow(ctx, key)
+		decision, err := f.shared.Allow(ctx, key, limit)
 		if err == nil {
 			done(breaker.Success)
 			return decision, nil
@@ -42,5 +42,5 @@ func (f *Failover) Allow(ctx context.Context, key string) (Decision, error) {
 	if f.policy == FailDeny {
 		return Decision{}, ErrUnavailable
 	}
-	return f.local.Allow(ctx, key)
+	return f.local.Allow(ctx, key, limit)
 }

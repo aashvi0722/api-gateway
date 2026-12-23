@@ -25,18 +25,19 @@ func newTestRedis(t *testing.T) *redis.Client {
 }
 
 func TestRedisBurstThenRefill(t *testing.T) {
-	r := NewRedis(newTestRedis(t), Limit{Capacity: 2, RefillPerSecond: 5}, time.Second)
+	limit := Limit{Capacity: 2, RefillPerSecond: 5}
+	r := NewRedis(newTestRedis(t), time.Second)
 	for want := 1; want >= 0; want-- {
-		if d := allow(t, r, "a"); !d.Allowed || d.Remaining != want {
+		if d := allow(t, r, "a", limit); !d.Allowed || d.Remaining != want {
 			t.Fatalf("got %+v, want allowed with %d remaining", d, want)
 		}
 	}
-	d := allow(t, r, "a")
+	d := allow(t, r, "a", limit)
 	if d.Allowed || d.RetryAfter <= 0 || d.RetryAfter > 200*time.Millisecond {
 		t.Fatalf("got %+v, want refused for up to 200ms", d)
 	}
 	time.Sleep(d.RetryAfter + 20*time.Millisecond)
-	if !allow(t, r, "a").Allowed {
+	if !allow(t, r, "a", limit).Allowed {
 		t.Fatal("refused after the promised wait")
 	}
 }
@@ -44,15 +45,15 @@ func TestRedisBurstThenRefill(t *testing.T) {
 func TestRedisLimitIsSharedBetweenInstances(t *testing.T) {
 	client := newTestRedis(t)
 	limit := Limit{Capacity: 50, RefillPerSecond: 0.001}
-	first, second := NewRedis(client, limit, 5*time.Second), NewRedis(client, limit, 5*time.Second)
-	if n := countAllowed(first, 100) + countAllowed(second, 100); n != 50 {
+	first, second := NewRedis(client, 5*time.Second), NewRedis(client, 5*time.Second)
+	if n := countAllowed(first, limit, 100) + countAllowed(second, limit, 100); n != 50 {
 		t.Fatalf("%d allowed across two instances, want exactly 50", n)
 	}
 }
 
 func TestRedisKeysExpire(t *testing.T) {
 	client := newTestRedis(t)
-	allow(t, NewRedis(client, Limit{Capacity: 10, RefillPerSecond: 2}, time.Second), "a")
+	allow(t, NewRedis(client, time.Second), "a", Limit{Capacity: 10, RefillPerSecond: 2})
 	ttl := client.PTTL(context.Background(), keyPrefix+"a").Val()
 	if ttl <= 0 || ttl > 5*time.Second {
 		t.Fatalf("ttl = %v, want up to 5s", ttl)
@@ -60,10 +61,11 @@ func TestRedisKeysExpire(t *testing.T) {
 }
 
 func TestRedisIgnoresClientCancellation(t *testing.T) {
-	r := NewRedis(newTestRedis(t), Limit{Capacity: 1, RefillPerSecond: 1}, time.Second)
+	limit := Limit{Capacity: 1, RefillPerSecond: 1}
+	r := NewRedis(newTestRedis(t), time.Second)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, err := r.Allow(ctx, "a"); err != nil {
+	if _, err := r.Allow(ctx, "a", limit); err != nil {
 		t.Fatalf("a disconnected client looked like a redis failure: %v", err)
 	}
 }

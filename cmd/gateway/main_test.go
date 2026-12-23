@@ -22,7 +22,7 @@ func TestShutdownWaitsForActiveRequests(t *testing.T) {
 	defer backend.Close()
 
 	path := filepath.Join(t.TempDir(), "gateway.yaml")
-	content := "routes: [{prefix: /api, target: '" + backend.URL + "'}]"
+	content := "routes: [{prefix: /api, target: '" + backend.URL + "', public: true}]"
 	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -37,7 +37,7 @@ func TestShutdownWaitsForActiveRequests(t *testing.T) {
 	ctx, stop := context.WithCancel(context.Background())
 	defer stop()
 	exited := make(chan error, 1)
-	go func() { exited <- run(ctx, []string{"-config", path}, getenv, io.Discard) }()
+	go func() { exited <- run(ctx, []string{"-config", path}, getenv, io.Discard, io.Discard) }()
 	waitUntilHealthy(t, path, getenv)
 
 	body := make(chan string, 1)
@@ -74,7 +74,7 @@ func freeAddress(t *testing.T) string {
 func waitUntilHealthy(t *testing.T, path string, getenv func(string) string) {
 	t.Helper()
 	for range 100 {
-		if run(context.Background(), []string{"-config", path, "-healthcheck"}, getenv, io.Discard) == nil {
+		if run(context.Background(), []string{"-config", path, "-healthcheck"}, getenv, io.Discard, io.Discard) == nil {
 			return
 		}
 		time.Sleep(20 * time.Millisecond)

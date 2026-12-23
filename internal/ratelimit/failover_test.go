@@ -15,7 +15,7 @@ type fakeLimiter struct {
 	calls int
 }
 
-func (f *fakeLimiter) Allow(context.Context, string) (Decision, error) {
+func (f *fakeLimiter) Allow(context.Context, string, Limit) (Decision, error) {
 	f.calls++
 	return Decision{Allowed: true, Remaining: 99}, f.err
 }
@@ -23,12 +23,12 @@ func (f *fakeLimiter) Allow(context.Context, string) (Decision, error) {
 func TestFailoverUsesLocalLimitDuringOutageThenRecovers(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		shared := &fakeLimiter{err: errors.New("down")}
-		local := NewMemory(Limit{Capacity: 5, RefillPerSecond: 0.001})
-		f := NewFailover(shared, local, FailLocal, breaker.New(2, time.Second, nil))
+		limit := Limit{Capacity: 5, RefillPerSecond: 0.001}
+		f := NewFailover(shared, NewMemory(), FailLocal, breaker.New(2, time.Second, nil))
 
 		allowed := 0
 		for range 20 {
-			if allow(t, f, "a").Allowed {
+			if allow(t, f, "a", limit).Allowed {
 				allowed++
 			}
 		}
@@ -41,7 +41,7 @@ func TestFailoverUsesLocalLimitDuringOutageThenRecovers(t *testing.T) {
 
 		shared.err = nil
 		time.Sleep(time.Second)
-		if d := allow(t, f, "a"); d.Remaining != 99 {
+		if d := allow(t, f, "a", limit); d.Remaining != 99 {
 			t.Errorf("got %+v, want the shared limiter to be used again", d)
 		}
 	})
@@ -51,7 +51,7 @@ func TestFailoverDeny(t *testing.T) {
 	shared := &fakeLimiter{err: errors.New("down")}
 	f := NewFailover(shared, nil, FailDeny, breaker.New(1, time.Minute, nil))
 	for range 3 {
-		if _, err := f.Allow(context.Background(), "a"); !errors.Is(err, ErrUnavailable) {
+		if _, err := f.Allow(context.Background(), "a", Limit{}); !errors.Is(err, ErrUnavailable) {
 			t.Fatalf("err = %v, want ErrUnavailable", err)
 		}
 	}

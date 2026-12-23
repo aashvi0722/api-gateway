@@ -8,7 +8,7 @@ import (
 	"time"
 )
 
-const minimal = "routes: [{prefix: /api, target: 'http://localhost:1'}]\n"
+const minimal = "routes: [{prefix: /api, target: 'http://localhost:1', public: true}]\n"
 
 func load(t *testing.T, content string, env map[string]string) (Config, error) {
 	t.Helper()
@@ -58,6 +58,8 @@ func TestRejectsBadConfig(t *testing.T) {
 		"missing scheme":     {"routes: [{prefix: /a, target: 'localhost:80'}]", "http or https"},
 		"file target":        {"routes: [{prefix: /a, target: 'file:///etc/passwd'}]", "http or https"},
 		"secret in target":   {"routes: [{prefix: /a, target: 'http://u:hunter2@x'}]", "credentials"},
+		"no keys file":       {"routes: [{prefix: /a, target: 'http://x'}]", "public: true"},
+		"half of TLS":        {minimal + "server: {tls: {cert_file: a.pem}}", "key_file"},
 		"timeout too long":   {"routes: [{prefix: /a, target: 'http://x', timeout: 5m}]", "read_timeout"},
 	} {
 		t.Run(name, func(t *testing.T) {

@@ -2,11 +2,14 @@
 server:
   listen: ":8080"
 
+auth:
+  keys_file: keys/keys.yaml # Managed with "gateway keys".
+
 redis:
   addr: "" # Set REDIS_ADDR to share limits between gateway instances.
   on_failure: local
 
-rate_limit: # Per client IP address.
+rate_limit: # For API keys without their own limit, and per address on public routes.
   capacity: 10
   refill_per_second: 2
 

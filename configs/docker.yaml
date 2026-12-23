@@ -1,4 +1,7 @@
 # Used by docker-compose.yml. REDIS_ADDR is set there.
+auth:
+  keys_file: /keys/keys.yaml
+
 rate_limit:
   capacity: 10
   refill_per_second: 2
