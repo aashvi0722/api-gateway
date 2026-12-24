@@ -30,6 +30,11 @@ func NewFailover(shared, local Limiter, policy FailurePolicy, b *breaker.Breaker
 	return &Failover{shared: shared, local: local, policy: policy, breaker: b}
 }
 
+// Shared reports whether the shared limiter is in use.
+func (f *Failover) Shared() bool {
+	return f.breaker.State() == breaker.Closed
+}
+
 func (f *Failover) Allow(ctx context.Context, key string, limit Limit) (Decision, error) {
 	if done, err := f.breaker.Acquire(); err == nil {
 		decision, err := f.shared.Allow(ctx, key, limit)

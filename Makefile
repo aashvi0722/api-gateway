@@ -15,7 +15,7 @@ run: build
 	./bin/gateway
 
 demo:
-	docker compose up --build
+	docker compose --profile monitoring up --build
 
 load: # make load API_KEY=gw_...
-	k6 run -e API_KEY=$(API_KEY) loadtest/loadtest.js
+	docker compose run --rm -e API_KEY=$(API_KEY) load

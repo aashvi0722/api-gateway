@@ -5,11 +5,14 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+
+	"github.com/aashvi0722/api-gateway/internal/upstream"
 )
 
 type route struct {
 	prefix  string
 	public  bool
+	pool    *upstream.Pool
 	handler http.Handler
 }
 

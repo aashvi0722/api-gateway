@@ -1,9 +1,10 @@
 // Package gateway is the HTTP pipeline every request passes through:
 // request ID, logging, panic recovery, routing, API key check, rate limiting, then
-// a proxy protected by a circuit breaker.
+// a proxy that balances load over the route's backends.
 package gateway
 
 import (
+	"context"
 	"errors"
 	"log/slog"
 	"math"
@@ -14,10 +15,11 @@ import (
 	"time"
 
 	"github.com/aashvi0722/api-gateway/internal/apikey"
-	"github.com/aashvi0722/api-gateway/internal/breaker"
 	"github.com/aashvi0722/api-gateway/internal/clientip"
 	"github.com/aashvi0722/api-gateway/internal/config"
+	"github.com/aashvi0722/api-gateway/internal/metrics"
 	"github.com/aashvi0722/api-gateway/internal/ratelimit"
+	"github.com/aashvi0722/api-gateway/internal/upstream"
 )
 
 // Gateway is an http.Handler.
@@ -29,28 +31,31 @@ type Gateway struct {
 	defaultLimit ratelimit.Limit
 	clients      *clientip.Resolver
 	maxBodyBytes int64
+	metrics      *metrics.Gateway
 	log          *slog.Logger
 	draining     atomic.Bool
+	active       atomic.Int64
 }
 
 // New builds the pipeline from a validated configuration.
-func New(cfg config.Config, keys *apikey.Store, limiter ratelimit.Limiter, log *slog.Logger) *Gateway {
+func New(cfg config.Config, keys *apikey.Store, limiter ratelimit.Limiter, m *metrics.Gateway, log *slog.Logger) *Gateway {
 	g := &Gateway{
 		keys:         keys,
 		limiter:      limiter,
 		defaultLimit: cfg.RateLimit,
 		clients:      clientip.NewResolver(cfg.Server.TrustedProxies),
 		maxBodyBytes: cfg.Server.MaxBodyBytes,
+		metrics:      m,
 		log:          log,
 	}
 	for _, rc := range cfg.Routes {
-		b := breaker.New(cfg.CircuitBreaker.MaxFailures, cfg.CircuitBreaker.Cooldown,
-			func(from, to breaker.State) {
-				log.Warn("circuit breaker changed state", "route", rc.Prefix, "from", from, "to", to)
-			})
-		g.routes = append(g.routes, &route{prefix: rc.Prefix, public: rc.Public, handler: newProxy(rc, b, log)})
+		pool := upstream.NewPool(rc, cfg.CircuitBreaker, m, log)
+		g.routes = append(g.routes, &route{
+			prefix: rc.Prefix, public: rc.Public, pool: pool, handler: newProxy(pool, log),
+		})
 	}
 	sortRoutes(g.routes)
+	g.registerGauges()
 
 	g.handler = g.observe(g.recoverPanics(http.HandlerFunc(g.dispatch)))
 	return g
@@ -58,6 +63,26 @@ func New(cfg config.Config, keys *apikey.Store, limiter ratelimit.Limiter, log *
 
 func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	g.handler.ServeHTTP(w, r)
+}
+
+// CheckBackends starts the health checks. They stop when ctx is cancelled.
+func (g *Gateway) CheckBackends(ctx context.Context) {
+	for _, r := range g.routes {
+		r.pool.CheckHealth(ctx)
+	}
+}
+
+func (g *Gateway) registerGauges() {
+	g.metrics.NewGauge("gateway_requests_in_flight", "Requests being handled now.", nil,
+		func(emit func(float64, ...string)) { emit(float64(g.active.Load())) })
+	g.metrics.NewGauge("gateway_backend_up", "1 if the backend is taking requests, otherwise 0.",
+		[]string{"route", "backend"}, func(emit func(float64, ...string)) {
+			for _, r := range g.routes {
+				r.pool.Status(func(backend string, available bool) {
+					emit(metrics.Bool(available), r.prefix, backend)
+				})
+			}
+		})
 }
 
 // StartDraining makes the readiness check fail, so that load balancers stop

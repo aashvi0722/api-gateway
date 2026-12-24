@@ -26,6 +26,7 @@ type Config struct {
 	// API key that has no limit of its own.
 	RateLimit      ratelimit.Limit `yaml:"rate_limit"`
 	CircuitBreaker CircuitBreaker  `yaml:"circuit_breaker"`
+	Metrics        Metrics         `yaml:"metrics"`
 	Routes         []Route         `yaml:"routes"`
 }
 
@@ -72,18 +73,43 @@ type CircuitBreaker struct {
 	Cooldown    time.Duration `yaml:"cooldown"`
 }
 
+// Metrics are served on their own address, so that they are never public by accident.
+type Metrics struct {
+	Listen string `yaml:"listen"`
+}
+
 type Route struct {
-	Prefix  string        `yaml:"prefix"`
-	Target  string        `yaml:"target"`
-	Timeout time.Duration `yaml:"timeout"`
+	Prefix string `yaml:"prefix"`
+	// Target is a shorthand for Targets with a single entry.
+	Target      string        `yaml:"target"`
+	Targets     []string      `yaml:"targets"`
+	Timeout     time.Duration `yaml:"timeout"`
+	Retries     *int          `yaml:"retries"`
+	HealthCheck HealthCheck   `yaml:"health_check"`
 	// Public routes can be used without an API key.
 	Public bool `yaml:"public"`
 
-	// URL is Target after parsing.
-	URL *url.URL `yaml:"-"`
+	// URLs are the targets after parsing.
+	URLs []*url.URL `yaml:"-"`
 }
 
-const defaultRouteTimeout = 15 * time.Second
+// HealthCheck is off unless Path is set.
+type HealthCheck struct {
+	Path     string        `yaml:"path"`
+	Interval time.Duration `yaml:"interval"`
+	Timeout  time.Duration `yaml:"timeout"`
+}
+
+// RetryWindow is how long after its start a request may still be retried.
+const RetryWindow = 5 * time.Second
+
+const (
+	defaultRouteTimeout   = 15 * time.Second
+	defaultRetries        = 1
+	maxRetries            = 5
+	defaultHealthInterval = 5 * time.Second
+	defaultHealthTimeout  = 2 * time.Second
+)
 
 func defaults() Config {
 	return Config{
@@ -179,8 +205,14 @@ func (c *Config) validate() error {
 		check(!seen[route.Prefix], "routes[%d]: duplicate prefix %q", i, route.Prefix)
 		// Otherwise the server would cut the connection before the route's own
 		// timeout could produce a proper response.
-		check(route.Timeout < min(c.Server.ReadTimeout, c.Server.WriteTimeout),
-			"routes[%d]: timeout must be shorter than server.read_timeout and server.write_timeout", i)
+
+		longest := route.Timeout
+		if *route.Retries > 0 && len(route.URLs) > 1 {
+			longest += RetryWindow
+		}
+		check(longest < min(c.Server.ReadTimeout, c.Server.WriteTimeout),
+			"routes[%d]: timeout plus retries can take %s, which must be shorter than server.read_timeout and server.write_timeout",
+			i, longest)
 		seen[route.Prefix] = true
 	}
 	return errors.Join(errs...)
@@ -195,24 +227,87 @@ func (r *Route) normalize() error {
 			return fmt.Errorf("prefix %q must look like /api/v1/users", r.Prefix)
 		}
 	}
-	target, err := url.Parse(r.Target)
-	if err != nil {
-		// The parse error can repeat credentials written in the URL.
-		return fmt.Errorf("target for %q is not a valid URL", r.Prefix)
+	if err := r.parseTargets(); err != nil {
+		return err
 	}
-	if (target.Scheme != "http" && target.Scheme != "https") || target.Hostname() == "" {
-		return fmt.Errorf("target for %q must be an http or https URL with a host", r.Prefix)
-	}
-	if target.User != nil || target.RawQuery != "" || target.Fragment != "" {
-		return fmt.Errorf("target for %q must not contain credentials, a query or a fragment", r.Prefix)
-	}
-	r.URL = target
-
 	if r.Timeout == 0 {
 		r.Timeout = defaultRouteTimeout
 	}
 	if r.Timeout < 0 {
 		return fmt.Errorf("timeout for %q must be greater than zero", r.Prefix)
+	}
+	if r.Retries == nil {
+		retries := defaultRetries
+		r.Retries = &retries
+	}
+	if *r.Retries < 0 || *r.Retries > maxRetries {
+		return fmt.Errorf("retries for %q must be between 0 and %d", r.Prefix, maxRetries)
+	}
+	if err := r.HealthCheck.normalize(); err != nil {
+		return fmt.Errorf("health_check for %q: %w", r.Prefix, err)
+	}
+	return nil
+}
+
+func (r *Route) parseTargets() error {
+	targets := r.Targets
+	if r.Target != "" {
+		if len(targets) > 0 {
+			return fmt.Errorf("%q must use either target or targets, not both", r.Prefix)
+		}
+		targets = []string{r.Target}
+	}
+	if len(targets) == 0 {
+		return fmt.Errorf("%q needs a target", r.Prefix)
+	}
+	seen := make(map[string]bool)
+	for _, target := range targets {
+		u, err := parseTarget(target)
+		if err != nil {
+			return fmt.Errorf("target for %q %w", r.Prefix, err)
+		}
+		if seen[u.Host] {
+			return fmt.Errorf("%q lists the target %s twice", r.Prefix, u.Host)
+		}
+		seen[u.Host] = true
+		r.URLs = append(r.URLs, u)
+	}
+	return nil
+}
+
+func parseTarget(target string) (*url.URL, error) {
+	u, err := url.Parse(target)
+	if err != nil {
+		// The parse error can repeat credentials written in the URL.
+		return nil, errors.New("is not a valid URL")
+	}
+	if (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
+		return nil, errors.New("must be an http or https URL with a host")
+	}
+	if u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return nil, errors.New("must not contain credentials, a query or a fragment")
+	}
+	return u, nil
+}
+
+func (h *HealthCheck) normalize() error {
+	if h.Path == "" {
+		if h.Interval != 0 || h.Timeout != 0 {
+			return errors.New("path is required")
+		}
+		return nil
+	}
+	if !strings.HasPrefix(h.Path, "/") || strings.ContainsAny(h.Path, "?#") {
+		return errors.New("path must start with / and have no query")
+	}
+	if h.Interval == 0 {
+		h.Interval = defaultHealthInterval
+	}
+	if h.Timeout == 0 {
+		h.Timeout = min(defaultHealthTimeout, h.Interval)
+	}
+	if h.Interval < 0 || h.Timeout < 0 || h.Timeout > h.Interval {
+		return errors.New("timeout must be positive and no longer than interval")
 	}
 	return nil
 }
