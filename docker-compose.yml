@@ -17,6 +17,15 @@ x-demo-backend: &demo-backend
     target: demo-backend
   networks: [private]
 
+x-demo-ai: &demo-ai
+  <<: *hardened
+  build:
+    context: .
+    target: demo-ai
+  environment:
+    DEMO_AI_KEY: not-a-real-secret
+  networks: [private]
+
 services:
   load-balancer:
     <<: *hardened
@@ -37,9 +46,12 @@ services:
     command: ["-config", "/configs/docker.yaml"]
     environment:
       REDIS_ADDR: redis:6379
+      DEMO_AI_KEY: not-a-real-secret
+      OPENAI_API_KEY: # Taken from your .env file, if it is there.
     volumes:
       - ./keys:/keys:ro
-    networks: [edge, private]
+    networks: [edge, private, internet]
+    extra_hosts: ["host.docker.internal:host-gateway"] # For Ollama on your computer.
     scale: 2
     cpus: 0.5 # Small on purpose, so that adding gateways shows a clear effect.
     depends_on:
@@ -53,6 +65,9 @@ services:
       context: .
       target: gateway
     entrypoint: ["/gateway", "-config", "/configs/docker.yaml", "keys"]
+    environment:
+      DEMO_AI_KEY: not-a-real-secret
+      OPENAI_API_KEY:
     volumes:
       - ./keys:/keys
     network_mode: none
@@ -87,12 +102,23 @@ services:
     hostname: orders
     command: ["-name", "orders", "-listen", ":8081"]
 
+  ai-1:
+    <<: *demo-ai
+    command: ["-name", "demo-1"]
+
+  ai-2:
+    <<: *demo-ai
+    command: ["-name", "demo-2"]
+
   redis:
     <<: *hardened
     image: redis:7-alpine
     user: redis
-    # Rate limits are short-lived, so nothing is written to disk.
-    command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "128mb", "--maxmemory-policy", "volatile-ttl"]
+    # AI budgets are written to disk every second, so a restart does not reset
+    # them. If memory runs out, rate limits go first, because they expire sooner.
+    command: ["redis-server", "--save", "", "--appendonly", "yes", "--maxmemory", "128mb", "--maxmemory-policy", "volatile-ttl"]
+    volumes:
+      - redis:/data
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 2s
@@ -131,6 +157,7 @@ services:
     profiles: [monitoring]
 
 volumes:
+  redis:
   prometheus:
   grafana:
 
@@ -143,3 +170,4 @@ networks:
         - subnet: 10.213.7.0/24 # Listed as trusted_proxies in configs/docker.yaml.
   private:
     internal: true
+  internet: # Lets the gateways reach real AI providers.

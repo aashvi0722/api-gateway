@@ -1,6 +1,6 @@
 // Package gateway is the HTTP pipeline every request passes through:
 // request ID, logging, panic recovery, routing, API key check, rate limiting, then
-// a proxy that balances load over the route's backends.
+// a proxy that balances load over the route's backends, or the AI API.
 package gateway
 
 import (
@@ -14,7 +14,9 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/aashvi0722/api-gateway/internal/ai"
 	"github.com/aashvi0722/api-gateway/internal/apikey"
+	"github.com/aashvi0722/api-gateway/internal/budget"
 	"github.com/aashvi0722/api-gateway/internal/clientip"
 	"github.com/aashvi0722/api-gateway/internal/config"
 	"github.com/aashvi0722/api-gateway/internal/metrics"
@@ -37,8 +39,9 @@ type Gateway struct {
 	active       atomic.Int64
 }
 
-// New builds the pipeline from a validated configuration.
-func New(cfg config.Config, keys *apikey.Store, limiter ratelimit.Limiter, m *metrics.Gateway, log *slog.Logger) *Gateway {
+// New builds the pipeline from a validated configuration. The ledger is only used
+// when AI is configured.
+func New(cfg config.Config, keys *apikey.Store, limiter ratelimit.Limiter, ledger *budget.Ledger, m *metrics.Gateway, log *slog.Logger) *Gateway {
 	g := &Gateway{
 		keys:         keys,
 		limiter:      limiter,
@@ -52,6 +55,16 @@ func New(cfg config.Config, keys *apikey.Store, limiter ratelimit.Limiter, m *me
 		pool := upstream.NewPool(rc, cfg.CircuitBreaker, m, log)
 		g.routes = append(g.routes, &route{
 			prefix: rc.Prefix, public: rc.Public, pool: pool, handler: newProxy(pool, log),
+		})
+	}
+	if cfg.AI != nil {
+		handler := ai.New(*cfg.AI, cfg.CircuitBreaker, keys, ledger, m, log)
+		g.routes = append(g.routes, &route{
+			prefix: cfg.AI.Prefix,
+			handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				info := infoFrom(r)
+				handler.Serve(w, r, info.key, info.id)
+			}),
 		})
 	}
 	sortRoutes(g.routes)
@@ -68,7 +81,9 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // CheckBackends starts the health checks. They stop when ctx is cancelled.
 func (g *Gateway) CheckBackends(ctx context.Context) {
 	for _, r := range g.routes {
-		r.pool.CheckHealth(ctx)
+		if r.pool != nil {
+			r.pool.CheckHealth(ctx)
+		}
 	}
 }
 
@@ -78,6 +93,9 @@ func (g *Gateway) registerGauges() {
 	g.metrics.NewGauge("gateway_backend_up", "1 if the backend is taking requests, otherwise 0.",
 		[]string{"route", "backend"}, func(emit func(float64, ...string)) {
 			for _, r := range g.routes {
+				if r.pool == nil {
+					continue
+				}
 				r.pool.Status(func(backend string, available bool) {
 					emit(metrics.Bool(available), r.prefix, backend)
 				})

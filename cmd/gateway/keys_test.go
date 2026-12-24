@@ -45,13 +45,14 @@ func TestKeyLifecycle(t *testing.T) {
 		return ok
 	}
 
-	first := command("create", "-name", "app", "-routes", "/api", "-days", "30", "-capacity", "5", "-refill", "0.5")
+	first := command("create", "-name", "app", "-routes", "/api", "-days", "30", "-capacity", "5", "-refill", "0.5",
+		"-budget-tokens", "5000", "-budget-usd", "2.5", "-budget-period", "day")
 	second := command("create", "-name", "app", "-routes", "*")
 	if !valid(first) || !valid(second) {
 		t.Fatal("a new key does not work")
 	}
 	list := command("list")
-	if !strings.Contains(list, "5 burst, 0.5/s") || strings.Contains(list, first) {
+	if !strings.Contains(list, "5 burst, 0.5/s") || !strings.Contains(list, "5000 tokens and $2.50 per day") || strings.Contains(list, first) {
 		t.Errorf("unexpected list:\n%s", list)
 	}
 	command("revoke", strings.Split(first, "_")[1])
@@ -70,6 +71,8 @@ func TestKeyCommandsRejectMistakes(t *testing.T) {
 		"unknown route":     {"create", "-name", "a", "-routes", "/typo"},
 		"half a limit":      {"create", "-name", "a", "-routes", "*", "-capacity", "5"},
 		"negative days":     {"create", "-name", "a", "-routes", "*", "-days", "-1"},
+		"bad budget period": {"create", "-name", "a", "-routes", "*", "-budget-usd", "1", "-budget-period", "week"},
+		"negative budget":   {"create", "-name", "a", "-routes", "*", "-budget-usd", "-1"},
 		"stray argument":    {"create", "-name", "a", "-routes", "*", "extra"},
 		"revoke unknown id": {"revoke", "nope"},
 	} {

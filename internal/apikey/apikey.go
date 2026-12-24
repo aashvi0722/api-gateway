@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/aashvi0722/api-gateway/internal/budget"
 	"github.com/aashvi0722/api-gateway/internal/ratelimit"
 )
 
@@ -33,6 +34,7 @@ type Key struct {
 	Hash      string           `yaml:"hash"`
 	Routes    []string         `yaml:"routes"`
 	RateLimit *ratelimit.Limit `yaml:"rate_limit,omitempty"`
+	Budget    *budget.Limit    `yaml:"budget,omitempty"`
 	CreatedAt time.Time        `yaml:"created_at"`
 	ExpiresAt *time.Time       `yaml:"expires_at,omitempty"`
 }
@@ -84,6 +86,11 @@ func (k Key) Validate() error {
 	if k.RateLimit != nil {
 		if err := k.RateLimit.Validate(); err != nil {
 			return fmt.Errorf("key %q: rate_limit: %w", k.Name, err)
+		}
+	}
+	if k.Budget != nil {
+		if err := k.Budget.Validate(); err != nil {
+			return fmt.Errorf("key %q: budget: %w", k.Name, err)
 		}
 	}
 	return nil

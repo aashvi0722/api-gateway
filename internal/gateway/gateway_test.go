@@ -63,7 +63,7 @@ func start(t *testing.T, backend http.Handler, o options) (*httptest.Server, *Ga
 		RateLimit:      ratelimit.Limit{Capacity: o.capacity, RefillPerSecond: 0.001},
 		CircuitBreaker: config.CircuitBreaker{MaxFailures: 3, Cooldown: o.cooldown},
 		Routes:         []config.Route{{Prefix: "/api", URLs: []*url.URL{target}, Retries: &retries, Timeout: o.timeout, Public: o.keys == nil}},
-	}, o.keys, o.limiter, metrics.NewGateway(), slog.New(slog.NewJSONHandler(o.log, nil)))
+	}, o.keys, o.limiter, nil, metrics.NewGateway(), slog.New(slog.NewJSONHandler(o.log, nil)))
 	server := httptest.NewServer(g)
 	t.Cleanup(server.Close)
 	return server, g
@@ -247,7 +247,12 @@ func TestDeadBackendHidesInternalAddress(t *testing.T) {
 	}), options{})
 	resp, body := do(t, "GET", server.URL+"/api", nil)
 	wantStatus(t, resp, http.StatusBadGateway)
-	var e errorBody
+	var e struct {
+		Error struct {
+			Code      string
+			RequestID string `json:"request_id"`
+		}
+	}
 	if err := json.Unmarshal([]byte(body), &e); err != nil || e.Error.Code != "backend_error" || e.Error.RequestID == "" {
 		t.Fatalf("unexpected body %q", body)
 	}
@@ -417,7 +422,7 @@ func BenchmarkPipeline(b *testing.B) {
 		RateLimit:      ratelimit.Limit{Capacity: 1e6, RefillPerSecond: 1e6},
 		CircuitBreaker: config.CircuitBreaker{MaxFailures: 3, Cooldown: time.Second},
 		Routes:         []config.Route{{Prefix: "/api", URLs: []*url.URL{target}, Retries: &retries, Timeout: time.Second, Public: true}},
-	}, nil, ratelimit.NewMemory(), metrics.NewGateway(), slog.New(slog.DiscardHandler))
+	}, nil, ratelimit.NewMemory(), nil, metrics.NewGateway(), slog.New(slog.DiscardHandler))
 	b.ReportAllocs()
 	for b.Loop() {
 		g.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/api", nil))

@@ -67,7 +67,11 @@ func NewPool(rc config.Route, cb config.CircuitBreaker, m *metrics.Gateway, log 
 			p.log.Warn("circuit breaker changed state", "backend", b.name, "from", from, "to", to)
 		})
 		p.backends = append(p.backends, b)
+		for _, result := range outcomeNames {
+			m.BackendRequests.Add(0, p.route, b.name, result)
+		}
 	}
+	m.Retries.Add(0, p.route)
 	return p
 }
 

@@ -20,6 +20,7 @@ import (
 
 	"github.com/aashvi0722/api-gateway/internal/apikey"
 	"github.com/aashvi0722/api-gateway/internal/breaker"
+	"github.com/aashvi0722/api-gateway/internal/budget"
 	"github.com/aashvi0722/api-gateway/internal/config"
 	"github.com/aashvi0722/api-gateway/internal/gateway"
 	"github.com/aashvi0722/api-gateway/internal/metrics"
@@ -88,10 +89,11 @@ func run(ctx context.Context, args []string, getenv func(string) string, out, me
 	}
 
 	m := metrics.NewGateway()
-	limiter, closeLimiter := newLimiter(ctx, cfg, m, log)
-	defer closeLimiter()
-
-	g := gateway.New(cfg, keys, limiter, m, log)
+	client := connectRedis(ctx, cfg.Redis, log)
+	if client != nil {
+		defer client.Close()
+	}
+	g := gateway.New(cfg, keys, newLimiter(cfg, client, m, log), newLedger(cfg, client, log), m, log)
 	g.CheckBackends(ctx)
 	stopMetrics, err := serveMetrics(cfg.Metrics.Listen, m, log)
 	if err != nil {
@@ -119,33 +121,39 @@ func loadKeys(ctx context.Context, path string, log *slog.Logger) (*apikey.Store
 	return keys, nil
 }
 
-// newLimiter uses Redis when it is configured and local memory otherwise.
-func newLimiter(ctx context.Context, cfg config.Config, m *metrics.Gateway, log *slog.Logger) (ratelimit.Limiter, func()) {
-	local := ratelimit.NewMemory()
-	if cfg.Redis.Addr == "" {
-		log.Warn("redis is not configured, rate limits apply to this instance only")
-		return local, func() {}
+// connectRedis returns nil when Redis is not configured.
+func connectRedis(ctx context.Context, cfg config.Redis, log *slog.Logger) *redis.Client {
+	if cfg.Addr == "" {
+		return nil
 	}
-
 	options := &redis.Options{
-		Addr:                  cfg.Redis.Addr,
-		Username:              cfg.Redis.Username,
-		Password:              cfg.Redis.Password,
+		Addr:                  cfg.Addr,
+		Username:              cfg.Username,
+		Password:              cfg.Password,
 		ContextTimeoutEnabled: true,
 		MaxRetries:            -1, // Failing over is faster than retrying.
 		DialTimeout:           time.Second,
 	}
-	if cfg.Redis.TLS {
+	if cfg.TLS {
 		options.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS12}
 	}
 	client := redis.NewClient(options)
 
-	pingCtx, cancel := context.WithTimeout(ctx, time.Second)
+	ctx, cancel := context.WithTimeout(ctx, time.Second)
 	defer cancel()
-	if err := client.Ping(pingCtx).Err(); err != nil {
-		log.Warn("redis is not reachable yet", "on_failure", cfg.Redis.OnFailure, "error", err)
+	if err := client.Ping(ctx).Err(); err != nil {
+		log.Warn("redis is not reachable yet", "on_failure", cfg.OnFailure, "error", err)
 	}
+	return client
+}
 
+// newLimiter uses Redis when it is configured and local memory otherwise.
+func newLimiter(cfg config.Config, client *redis.Client, m *metrics.Gateway, log *slog.Logger) ratelimit.Limiter {
+	local := ratelimit.NewMemory()
+	if client == nil {
+		log.Warn("redis is not configured, rate limits apply to this instance only")
+		return local
+	}
 	b := breaker.New(cfg.CircuitBreaker.MaxFailures, cfg.CircuitBreaker.Cooldown,
 		func(from, to breaker.State) {
 			log.Warn("redis circuit breaker changed state", "from", from, "to", to)
@@ -155,7 +163,19 @@ func newLimiter(ctx context.Context, cfg config.Config, m *metrics.Gateway, log 
 	limiter := ratelimit.NewFailover(shared, local, policy, b)
 	m.NewGauge("gateway_redis_up", "1 if rate limits are shared through Redis, otherwise 0.", nil,
 		func(emit func(float64, ...string)) { emit(metrics.Bool(limiter.Shared())) })
-	return limiter, func() { _ = client.Close() }
+	return limiter
+}
+
+// newLedger never falls back to local memory when Redis fails, because then each
+// instance would allow the full budget again.
+func newLedger(cfg config.Config, client *redis.Client, log *slog.Logger) *budget.Ledger {
+	if client != nil {
+		return budget.NewRedisLedger(client)
+	}
+	if cfg.AI != nil {
+		log.Warn("redis is not configured, AI budgets start again whenever the gateway restarts")
+	}
+	return budget.NewMemoryLedger()
 }
 
 // serveMetrics starts a separate server, if an address is configured. It stays up

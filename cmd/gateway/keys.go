@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/aashvi0722/api-gateway/internal/apikey"
+	"github.com/aashvi0722/api-gateway/internal/budget"
 	"github.com/aashvi0722/api-gateway/internal/config"
 	"github.com/aashvi0722/api-gateway/internal/ratelimit"
 )
@@ -51,6 +52,9 @@ func createKey(cfg config.Config, keys []apikey.Key, args []string, out, message
 	days := flags.Int("days", 0, "days until the key expires (0 means never)")
 	capacity := flags.Int("capacity", 0, "largest burst of requests (default: the configured rate_limit)")
 	refill := flags.Float64("refill", 0, "sustained requests per second (default: the configured rate_limit)")
+	budgetTokens := flags.Int64("budget-tokens", 0, "AI tokens allowed per period (0 means no limit)")
+	budgetUSD := flags.Float64("budget-usd", 0, "US dollars of AI use allowed per period (0 means no limit)")
+	budgetPeriod := flags.String("budget-period", "month", "how often the budget starts again: day or month")
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
@@ -80,6 +84,10 @@ func createKey(cfg config.Config, keys []apikey.Key, args []string, out, message
 		key.RateLimit = &ratelimit.Limit{Capacity: *capacity, RefillPerSecond: *refill}
 	}
 
+	if *budgetTokens != 0 || *budgetUSD != 0 {
+		key.Budget = &budget.Limit{Tokens: *budgetTokens, USD: *budgetUSD, Period: budget.Period(*budgetPeriod)}
+	}
+
 	key, secret := apikey.Generate(key)
 	if err := key.Validate(); err != nil {
 		return err
@@ -102,8 +110,7 @@ func parseRoutes(cfg config.Config, list string) ([]string, error) {
 	var routes []string
 	for item := range strings.SplitSeq(list, ",") {
 		prefix := strings.TrimSpace(item)
-		known := slices.ContainsFunc(cfg.Routes, func(r config.Route) bool { return r.Prefix == prefix })
-		if !known {
+		if !slices.Contains(cfg.Prefixes(), prefix) {
 			return nil, fmt.Errorf("no route with prefix %q in the configuration", prefix)
 		}
 		routes = append(routes, prefix)
@@ -113,11 +120,14 @@ func parseRoutes(cfg config.Config, list string) ([]string, error) {
 
 func listKeys(keys []apikey.Key, out io.Writer) error {
 	table := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(table, "ID\tNAME\tROUTES\tLIMIT\tEXPIRES")
+	fmt.Fprintln(table, "ID\tNAME\tROUTES\tLIMIT\tAI BUDGET\tEXPIRES")
 	for _, k := range keys {
-		limit, expires := "default", "never"
+		limit, allowance, expires := "default", "default", "never"
 		if k.RateLimit != nil {
 			limit = fmt.Sprintf("%d burst, %g/s", k.RateLimit.Capacity, k.RateLimit.RefillPerSecond)
+		}
+		if k.Budget != nil {
+			allowance = describeBudget(*k.Budget)
 		}
 		if k.ExpiresAt != nil {
 			expires = k.ExpiresAt.Format(time.DateOnly)
@@ -125,9 +135,20 @@ func listKeys(keys []apikey.Key, out io.Writer) error {
 		if k.Expired() {
 			expires += " (expired)"
 		}
-		fmt.Fprintf(table, "%s\t%s\t%s\t%s\t%s\n", k.ID, k.Name, strings.Join(k.Routes, ","), limit, expires)
+		fmt.Fprintf(table, "%s\t%s\t%s\t%s\t%s\t%s\n", k.ID, k.Name, strings.Join(k.Routes, ","), limit, allowance, expires)
 	}
 	return table.Flush()
+}
+
+func describeBudget(b budget.Limit) string {
+	var parts []string
+	if b.Tokens > 0 {
+		parts = append(parts, fmt.Sprintf("%d tokens", b.Tokens))
+	}
+	if b.USD > 0 {
+		parts = append(parts, fmt.Sprintf("$%.2f", b.USD))
+	}
+	return strings.Join(parts, " and ") + " per " + string(b.Period)
 }
 
 func revokeKey(path string, keys []apikey.Key, args []string, messages io.Writer) error {

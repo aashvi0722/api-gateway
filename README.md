@@ -1,8 +1,11 @@
 # API Gateway
 
-A small, self-hosted API gateway written in Go. Put it in front of your services
-to get API keys, shared rate limits, HTTPS, load balancing, protection from failing
-backends, and live metrics.
+**Put it in front of your AI APIs. Your provider keys stay secret, and nobody can run up
+a surprise bill.**
+
+A small, self-hosted API gateway written in Go. Put it in front of your services or AI
+providers to get API keys, shared rate limits, HTTPS, load balancing, protection from
+failing backends, and live metrics.
 
 ## Quick start
 
@@ -30,6 +33,78 @@ go run ./cmd/gateway             # terminal 2, listens on :8080
 ```
 
 Without Redis, each gateway instance keeps its own limits.
+
+## AI gateway
+
+Your apps talk to the gateway exactly as they would talk to OpenAI. They only ever see
+their own `gw_` key.
+
+```python
+from openai import OpenAI
+
+client = OpenAI(api_key="YOUR_KEY", base_url="http://localhost:8080/v1")
+answer = client.chat.completions.create(
+    model="demo",
+    messages=[{"role": "user", "content": "Hello!"}],
+)
+print(answer.choices[0].message.content)
+```
+
+The Docker demo answers with a fake AI, so it is free to try. What the gateway adds:
+
+- **Secret provider keys.** They are read from environment variables, and never logged or
+  sent to clients.
+- **Budgets.** Each API key gets a number of tokens, an amount of money, or both, per day
+  or month.
+- **Switching.** Every model has a list of providers. If one fails, the next one answers,
+  and `X-Gateway-Provider` says which it was.
+- **Costs.** The dashboard shows who spent how much. Questions and answers are not logged.
+
+### Budgets
+
+```sh
+gateway keys create -name chatbot -routes /v1 -budget-usd 10 -budget-period month
+gateway keys create -name intern -routes /v1 -budget-tokens 50000 -budget-period day
+```
+
+Keys without a budget get `ai.default_budget`. `GET /v1/usage` shows a key how much of its
+budget is left. Periods follow UTC.
+
+The most a request could cost is reserved before it is sent, and corrected once the real
+cost is known. This has two effects:
+
+- A request is refused if it *might* not fit. A lower `max_tokens` makes it fit sooner.
+- An answer that is cancelled halfway is charged as if it had been as long as allowed,
+  because the provider does not say what it really cost.
+
+Input tokens can only be estimated in advance. The estimate is careful, but for unusual
+input, such as many large images, the last request may go slightly over the limit. Costs
+come from the prices in your configuration and ignore discounts, so check them against
+your provider's bill.
+
+### Real providers
+
+Anything with an OpenAI-compatible API works. In `configs/docker.yaml`:
+
+```yaml
+ai:
+  providers:
+    - name: openai
+      base_url: https://api.openai.com/v1
+      api_key_env: OPENAI_API_KEY
+      output_limit_field: max_completion_tokens
+    - name: ollama # Runs on your own computer, for free.
+      base_url: http://host.docker.internal:11434/v1
+  models:
+    - name: chat # The name that your apps use.
+      targets: # Tried from top to bottom. Prices are in US dollars per million tokens.
+        - {provider: openai, model: MODEL_NAME, input_price: 0.00, output_price: 0.00}
+        - {provider: ollama, model: llama3.2, input_price: 0, output_price: 0}
+```
+
+Put `OPENAI_API_KEY=...` in a file named `.env`, which Git ignores. Fill in the model name
+and its current prices from the provider's website. Setting a spending limit at the
+provider as well is a good second line of defence.
 
 ## Dashboard
 
@@ -98,6 +173,9 @@ Cheap checks come first, so unwanted requests never reach a backend.
 | Backend is too slow, not retried | 504 `backend_timeout` |
 | No healthy backend is left | 503 `backend_unavailable` |
 | Redis is down and `on_failure` is `deny` | 503 `limiter_unavailable` |
+| AI request does not fit in the budget | 429 `budget_exceeded`, with `Retry-After` |
+| No AI provider can answer | 503 `ai_unavailable` |
+| Redis is down, so budgets cannot be checked | 503 `budget_unavailable` |
 
 ## Backends
 
@@ -178,6 +256,12 @@ go run ./cmd/gateway -config configs/gateway.yaml -validate
 | `rate_limit.capacity` | `10` | Largest burst per key without its own limit, or per address on public routes |
 | `rate_limit.refill_per_second` | `2` | Sustained requests per second, counted the same way |
 | `metrics.listen` | none | Private address for `/metrics`. Empty turns it off |
+| `ai.prefix` | `/v1` | Path prefix of the AI API |
+| `ai.default_budget` | 100000 tokens per `day` | Has `tokens`, `usd` and `period`, for keys without a budget |
+| `ai.max_output_tokens` | `4096` | Longest answer a request can ask for |
+| `ai.timeout` | `5m` | Longest time for a whole answer |
+| `ai.providers[].api_key_env` | none | Environment variable with the provider's key |
+| `ai.providers[].output_limit_field` | `max_tokens` | What the provider calls the longest allowed answer |
 | `circuit_breaker.max_failures` | `3` | Failures in a row before opening |
 | `circuit_breaker.cooldown` | `10s` | Wait before trying the backend again |
 | `routes[].prefix` | required | Path prefix. The longest match wins |
@@ -217,6 +301,10 @@ shutdown begins.
   anyone could fill the memory by inventing new ones.
 - **The metrics code is small and has no dependencies**, because the gateway only needs
   counters, histograms and gauges.
+- **AI requests stop when Redis is down**, unlike others. Without it, spending could not
+  be limited.
+- **Unknown AI options are refused**, because one of them might raise the price of a
+  request, such as a faster service level.
 - **Query strings are not logged**, because they can contain secrets.
 
 ## Project layout
@@ -224,13 +312,17 @@ shutdown begins.
 ```
 cmd/gateway         server and key management commands
 cmd/demo-backend    example service
+cmd/demo-ai         fake AI provider
 internal/gateway    request pipeline, routing and proxy
+internal/ai         AI API: providers, streaming and charging
+internal/budget     AI budgets, kept in Redis
 internal/upstream   load balancing, health checks and retries
 internal/metrics    metrics in Prometheus format
 internal/apikey     API key creation, storage and checking
 internal/ratelimit  Redis and in-memory limiters, and failover between them
 internal/breaker    circuit breaker
 internal/clientip   client address detection
+internal/respond    JSON answers from the gateway itself
 internal/config     configuration loading and validation
 internal/reload     notices changed files while running
 deploy/             load balancer, Prometheus and Grafana for the demo
@@ -241,13 +333,15 @@ deploy/             load balancer, Prometheus and Grafana for the demo
 ```sh
 make lint
 make test                                   # skips the Redis tests
-TEST_REDIS_ADDR=localhost:6379 make test    # erases Redis database 15
+TEST_REDIS_ADDR=localhost:6379 make test    # erases Redis databases 14 and 15
 make load API_KEY=gw_...                    # needs the Docker demo running
 ```
 
 ## Current limits
 
-- Redis is a single instance. If it fails, limits are no longer shared until it is back.
+- Redis is a single instance. If it fails, limits are no longer shared, and AI requests
+  are refused, until it is back.
+- The AI API covers chat completions only, not embeddings, images or audio.
 - Changing routes needs a restart.
 - Certificates must be obtained separately, for example with certbot.
 - API keys identify applications. There is no login for individual users.

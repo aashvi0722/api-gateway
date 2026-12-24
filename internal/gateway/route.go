@@ -12,7 +12,7 @@ import (
 type route struct {
 	prefix  string
 	public  bool
-	pool    *upstream.Pool
+	pool    *upstream.Pool // Nil for the AI API.
 	handler http.Handler
 }
 

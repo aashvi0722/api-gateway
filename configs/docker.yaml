@@ -25,3 +25,33 @@ routes:
     health_check:
       path: /healthz
       interval: 3s
+
+ai: # Offers /v1/chat/completions, like OpenAI.
+  default_budget: # For API keys without a budget of their own.
+    tokens: 100000
+    period: day
+  max_output_tokens: 1000
+
+  providers:
+    - name: demo-1 # Not a real AI, so that trying the gateway is free.
+      base_url: http://ai-1:8084/v1
+      api_key_env: DEMO_AI_KEY
+    - name: demo-2
+      base_url: http://ai-2:8084/v1
+      api_key_env: DEMO_AI_KEY
+    # - name: ollama # Free, and runs on your computer: https://ollama.com
+    #   base_url: http://host.docker.internal:11434/v1
+    # - name: openai # Put OPENAI_API_KEY=sk-... in a file named .env
+    #   base_url: https://api.openai.com/v1
+    #   api_key_env: OPENAI_API_KEY
+    #   output_limit_field: max_completion_tokens
+
+  models: # The names that clients use. Targets are tried from top to bottom.
+    - name: demo
+      targets: # Prices are in US dollars per million tokens. These are made up.
+        - {provider: demo-1, model: demo-large, input_price: 2.50, output_price: 10.00}
+        - {provider: demo-2, model: demo-small, input_price: 0.50, output_price: 1.50}
+    # - name: chat
+    #   targets: # Copy the current prices from the provider's website.
+    #     - {provider: openai, model: MODEL_NAME, input_price: 0.00, output_price: 0.00}
+    #     - {provider: ollama, model: llama3.2, input_price: 0, output_price: 0}

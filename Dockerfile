@@ -9,6 +9,10 @@ FROM gcr.io/distroless/static-debian12:nonroot AS demo-backend
 COPY --from=build /out/demo-backend /demo-backend
 ENTRYPOINT ["/demo-backend"]
 
+FROM gcr.io/distroless/static-debian12:nonroot AS demo-ai
+COPY --from=build /out/demo-ai /demo-ai
+ENTRYPOINT ["/demo-ai"]
+
 FROM gcr.io/distroless/static-debian12:nonroot AS gateway
 COPY --from=build /out/gateway /gateway
 COPY configs /configs
