@@ -1,11 +1,24 @@
 # API Gateway
 
+[![CI](https://github.com/aashvi0722/api-gateway/actions/workflows/ci.yml/badge.svg)](https://github.com/aashvi0722/api-gateway/actions/workflows/ci.yml)
+[![Licence: MIT](https://img.shields.io/badge/licence-MIT-blue.svg)](LICENSE)
+
 **Put it in front of your AI APIs. Your provider keys stay secret, and nobody can run up
 a surprise bill.**
 
 A small, self-hosted API gateway written in Go. Put it in front of your services or AI
 providers to get API keys, shared rate limits, HTTPS, load balancing, protection from
 failing backends, and live metrics.
+
+![The dashboard after load tests with two and then four gateways](docs/dashboard.png)
+
+- **Safe:** hashed API keys, secret provider keys, and budgets that hold even when hundreds
+  of requests arrive at once.
+- **Keeps going:** failing services and AI providers are skipped, and come back by
+  themselves.
+- **Grows with you:** four gateways answered 6,200 requests per second, with no failures in
+  over 500,000 requests. See [Scaling](#scaling).
+- **Small:** one Go program with two direct dependencies.
 
 ## Quick start
 
@@ -106,7 +119,20 @@ Put `OPENAI_API_KEY=...` in a file named `.env`, which Git ignores. Fill in the 
 and its current prices from the provider's website. Setting a spending limit at the
 provider as well is a good second line of defence.
 
+### Try a real AI for free
+
+[Ollama](https://ollama.com) runs AI models on your own computer. Install it, then:
+
+```sh
+ollama pull llama3.2:1b
+docker compose -f docker-compose.yml -f examples/ollama.yml up --build --detach
+```
+
+The model `demo` is now answered by Ollama, and by the fake AI if you stop Ollama.
+
 ## Dashboard
+
+![Spending per API key, and a switch to another provider](docs/dashboard-ai.png)
 
 ```sh
 docker compose --profile monitoring up --build --detach
@@ -210,22 +236,38 @@ Gateways share nothing but Redis and the key file, so you can add more at any ti
 docker compose up --build --detach --scale gateway=3
 ```
 
-Throughput with each gateway limited to 15% of one CPU core, behind nginx and sharing
-one Redis (average of two runs, 30 connections):
+Results of the load test below, with each gateway limited to half a CPU core. All of it
+ran on one Windows PC with Docker Desktop, with 100 connections for 20 seconds (average of
+three runs):
 
-| Gateways | Requests per second | Compared to one |
-|---|---|---|
-| 1 | 740 | 1.0x |
-| 2 | 1,470 | 2.0x |
-| 3 | 2,220 | 3.0x |
+| Gateways | Requests per second | Median response | Failed |
+|---|---|---|---|
+| 2 | 2,327 | 14 ms | 0 of 140,008 |
+| 4 | 6,195 | 4 ms | 0 of 372,841 |
 
-The limit is artificial, so that several gateways fit on a 2-core test machine. It
-shows how throughput grows, not how fast a gateway can be. To measure your own setup:
+The limit is there to make the effect of adding gateways visible, so this is not the most
+that a gateway can do. More than twice the speed from twice the gateways is a side effect
+of it: fewer connections per gateway mean fewer pauses. To measure your own setup:
 
 ```sh
 docker compose run --rm keys create -name load -routes "*" -capacity 1000000 -refill 1000000
 docker compose run --rm -e API_KEY=YOUR_KEY load
 ```
+
+## Use it for your own services
+
+`examples/` holds a small setup that uses the published image, so nothing has to be built.
+Copy `docker-compose.yml` and `gateway.yaml` from there into an empty folder and follow the
+notes at the top of the first. Programs for Linux, macOS and Windows are on the
+[releases page](https://github.com/aashvi0722/api-gateway/releases).
+
+### Going public
+
+- **Turn on HTTPS**, here or in a proxy in front. Otherwise API keys can be read on the way.
+- **Set `server.trusted_proxies`** if there is a proxy in front, and only then.
+- **Give Redis a password**, and never make it, or `metrics.listen`, reachable from outside.
+- **Give every app its own key**, with only the routes it needs, a budget and an expiry date.
+- **Set a spending limit at your AI provider too**, as a second line of defence.
 
 ## Configuration
 
@@ -325,6 +367,8 @@ internal/clientip   client address detection
 internal/respond    JSON answers from the gateway itself
 internal/config     configuration loading and validation
 internal/reload     notices changed files while running
+examples/           setups to copy
+scripts/            builds a release
 deploy/             load balancer, Prometheus and Grafana for the demo
 ```
 
@@ -345,3 +389,12 @@ make load API_KEY=gw_...                    # needs the Docker demo running
 - Changing routes needs a restart.
 - Certificates must be obtained separately, for example with certbot.
 - API keys identify applications. There is no login for individual users.
+
+## Releasing
+
+Add a section to `CHANGELOG.md`, then push a tag such as `v1.0.1`. GitHub tests the code and
+publishes the programs and the Docker image.
+
+## Licence
+
+[MIT](LICENSE)

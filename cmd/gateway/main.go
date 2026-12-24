@@ -33,6 +33,9 @@ const (
 	reloadInterval = 5 * time.Second
 )
 
+// version is set when a release is built.
+var version = "dev"
+
 const usage = `Usage:
   gateway [flags]                    run the gateway
   gateway [flags] keys create|list|revoke
@@ -54,6 +57,7 @@ func run(ctx context.Context, args []string, getenv func(string) string, out, me
 	configPath := flags.String("config", "configs/gateway.yaml", "path to the configuration file")
 	validate := flags.Bool("validate", false, "check the configuration and exit")
 	healthcheck := flags.Bool("healthcheck", false, "check a running gateway and exit")
+	showVersion := flags.Bool("version", false, "print the version and exit")
 	flags.SetOutput(messages)
 	flags.Usage = func() {
 		fmt.Fprint(messages, usage)
@@ -66,6 +70,10 @@ func run(ctx context.Context, args []string, getenv func(string) string, out, me
 		return err
 	}
 
+	if *showVersion {
+		fmt.Fprintln(out, version)
+		return nil
+	}
 	cfg, err := config.Load(*configPath, getenv)
 	if err != nil {
 		return err
@@ -232,7 +240,7 @@ func serve(ctx context.Context, cfg config.Server, g *gateway.Gateway, log *slog
 		log.Warn("HTTPS is off, so API keys can be read on the network. " +
 			"Set server.tls, or put a proxy with HTTPS in front and set server.trusted_proxies")
 	}
-	log.Info("gateway started", "address", listener.Addr().String(), "https", cfg.TLS.Enabled())
+	log.Info("gateway started", "version", version, "address", listener.Addr().String(), "https", cfg.TLS.Enabled())
 
 	failed := make(chan error, 1)
 	go func() {
