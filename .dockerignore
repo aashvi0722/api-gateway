@@ -6,3 +6,4 @@ certs
 loadtest
 deploy
 *.md
+.env

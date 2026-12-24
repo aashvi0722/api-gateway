@@ -17,6 +17,7 @@ import (
 type Registry struct {
 	mu      sync.Mutex
 	metrics []metric
+	before  []func()
 }
 
 type metric interface {
@@ -29,11 +30,21 @@ func (r *Registry) add(m metric) {
 	r.metrics = append(r.metrics, m)
 }
 
+// BeforeScrape registers f to run at the start of every scrape.
+func (r *Registry) BeforeScrape(f func()) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.before = append(r.before, f)
+}
+
 func (r *Registry) ServeHTTP(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 	r.mu.Lock()
-	metrics := slices.Clone(r.metrics)
+	metrics, before := slices.Clone(r.metrics), slices.Clone(r.before)
 	r.mu.Unlock()
+	for _, f := range before {
+		f()
+	}
 	out := bufio.NewWriter(w)
 	for _, m := range metrics {
 		m.write(out)
@@ -112,27 +123,47 @@ func (s *series[T]) sorted() []*entry[T] {
 	return entries
 }
 
+// number is a float64 that can be added to concurrently.
+type number struct {
+	bits atomic.Uint64
+}
+
+func (n *number) add(v float64) {
+	for {
+		old := n.bits.Load()
+		if n.bits.CompareAndSwap(old, math.Float64bits(math.Float64frombits(old)+v)) {
+			return
+		}
+	}
+}
+
+func (n *number) load() float64 { return math.Float64frombits(n.bits.Load()) }
+
 // Counter is a number that only goes up.
 type Counter struct {
-	series[atomic.Uint64]
+	series[number]
 }
 
 func (r *Registry) NewCounter(name, help string, labels ...string) *Counter {
-	c := &Counter{series[atomic.Uint64]{
+	c := &Counter{series[number]{
 		family: family{name, help, "counter", labels},
-		create: func() *atomic.Uint64 { return new(atomic.Uint64) },
+		create: func() *number { return new(number) },
 	}}
 	r.add(c)
 	return c
 }
 
 // Inc adds one to the series with these label values.
-func (c *Counter) Inc(values ...string) { c.get(values).Add(1) }
+func (c *Counter) Inc(values ...string) { c.Add(1, values...) }
+
+// Add adds v, which must not be negative. Adding 0 makes a series visible before
+// anything has happened, so that dashboards show 0 instead of nothing.
+func (c *Counter) Add(v float64, values ...string) { c.get(values).add(v) }
 
 func (c *Counter) write(w *bufio.Writer) {
 	c.writeHeader(w)
 	for _, e := range c.sorted() {
-		c.writeSample(w, "", e.labels, float64(e.value.Load()))
+		c.writeSample(w, "", e.labels, e.value.load())
 	}
 }
 
@@ -144,7 +175,7 @@ type Histogram struct {
 
 type buckets struct {
 	counts []atomic.Uint64 // The last one is for values above every bound.
-	sum    atomic.Uint64   // The bits of a float64.
+	sum    number
 }
 
 func (r *Registry) NewHistogram(name, help string, bounds []float64, labels ...string) *Histogram {
@@ -164,12 +195,7 @@ func (h *Histogram) Observe(value float64, values ...string) {
 	b := h.get(values)
 	i, _ := slices.BinarySearch(h.bounds, value)
 	b.counts[i].Add(1)
-	for {
-		old := b.sum.Load()
-		if b.sum.CompareAndSwap(old, math.Float64bits(math.Float64frombits(old)+value)) {
-			return
-		}
-	}
+	b.sum.add(value)
 }
 
 func (h *Histogram) write(w *bufio.Writer) {
@@ -188,7 +214,7 @@ func (h *Histogram) write(w *bufio.Writer) {
 			}
 			h.writeSample(w, "_bucket", e.labels+separator+`le="`+formatFloat(bound)+`"`, float64(total))
 		}
-		h.writeSample(w, "_sum", e.labels, math.Float64frombits(e.value.sum.Load()))
+		h.writeSample(w, "_sum", e.labels, e.value.sum.load())
 		h.writeSample(w, "_count", e.labels, float64(total))
 	}
 }

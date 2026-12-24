@@ -3,6 +3,8 @@ package apikey
 import (
 	"errors"
 	"io/fs"
+	"maps"
+	"slices"
 	"sync/atomic"
 )
 
@@ -51,10 +53,10 @@ func (s *Store) Authenticate(secret string) (Key, bool) {
 	return k, true
 }
 
-// Len returns the number of loaded keys.
-func (s *Store) Len() int {
+// Keys returns all loaded keys, in no particular order.
+func (s *Store) Keys() []Key {
 	if keys := s.keys.Load(); keys != nil {
-		return len(*keys)
+		return slices.Collect(maps.Values(*keys))
 	}
-	return 0
+	return nil
 }

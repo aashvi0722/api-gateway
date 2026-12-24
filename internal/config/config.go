@@ -27,6 +27,7 @@ type Config struct {
 	RateLimit      ratelimit.Limit `yaml:"rate_limit"`
 	CircuitBreaker CircuitBreaker  `yaml:"circuit_breaker"`
 	Metrics        Metrics         `yaml:"metrics"`
+	AI             *AI             `yaml:"ai"`
 	Routes         []Route         `yaml:"routes"`
 }
 
@@ -151,14 +152,14 @@ func Load(path string, getenv func(string) string) (Config, error) {
 	cfg.Redis.Username = getenv("REDIS_USERNAME")
 	cfg.Redis.Password = getenv("REDIS_PASSWORD")
 
-	if err := cfg.validate(); err != nil {
+	if err := cfg.validate(getenv); err != nil {
 		return Config{}, fmt.Errorf("invalid config: %w", err)
 	}
 	return cfg, nil
 }
 
 // validate reports every problem at once, and fills in the parsed route URLs.
-func (c *Config) validate() error {
+func (c *Config) validate(getenv func(string) string) error {
 	var errs []error
 	check := func(ok bool, format string, args ...any) {
 		if !ok {
@@ -192,7 +193,7 @@ func (c *Config) validate() error {
 	}
 	check(c.CircuitBreaker.MaxFailures >= 1, "circuit_breaker.max_failures must be at least 1")
 
-	check(len(c.Routes) > 0, "at least one route is required")
+	check(len(c.Routes) > 0 || c.AI != nil, "at least one route, or ai, is required")
 	seen := make(map[string]bool)
 	for i := range c.Routes {
 		route := &c.Routes[i]
@@ -215,7 +216,26 @@ func (c *Config) validate() error {
 			i, longest)
 		seen[route.Prefix] = true
 	}
+	if c.AI != nil {
+		if err := c.AI.normalize(getenv); err != nil {
+			errs = append(errs, fmt.Errorf("ai: %w", err))
+		}
+		check(c.Auth.KeysFile != "", "ai needs auth.keys_file")
+		check(!seen[c.AI.Prefix], "ai: the prefix %q is also used by a route", c.AI.Prefix)
+	}
 	return errors.Join(errs...)
+}
+
+// Prefixes returns every path prefix that an API key can be given access to.
+func (c *Config) Prefixes() []string {
+	var prefixes []string
+	for _, r := range c.Routes {
+		prefixes = append(prefixes, r.Prefix)
+	}
+	if c.AI != nil {
+		prefixes = append(prefixes, c.AI.Prefix)
+	}
+	return prefixes
 }
 
 var validPrefix = regexp.MustCompile(`^(/[A-Za-z0-9_~-][A-Za-z0-9._~-]*)+$`)

@@ -44,6 +44,15 @@ jobs:
             -H "Authorization: Bearer $key" "$url"
           test "$(curl --silent --output /dev/null --write-out '%{http_code}' "$url")" = 401
 
+          ask() {
+            curl --fail --silent --show-error -H "Authorization: Bearer $key" -H 'Content-Type: application/json' \
+              -d '{"model":"demo","messages":[{"role":"user","content":"hi"}]}' http://localhost:8080/v1/chat/completions
+          }
+          ask | grep 'demo-1'
+          docker compose stop ai-1
+          ask | grep 'demo-2'
+          curl --fail --silent --show-error -H "Authorization: Bearer $key" http://localhost:8080/v1/usage | grep '"used"'
+
           docker compose stop users-1 # Nobody should notice.
           for _ in $(seq 50); do
             curl --fail --silent --show-error --output /dev/null -H "Authorization: Bearer $key" "$url"

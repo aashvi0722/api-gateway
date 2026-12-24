@@ -29,3 +29,13 @@ routes:
   - prefix: /api/v1/orders
     target: http://localhost:8082
     timeout: 10s
+
+# An OpenAI-compatible API. See configs/docker.yaml and the README for more.
+# ai:
+#   providers:
+#     - name: ollama
+#       base_url: http://localhost:11434/v1
+#   models:
+#     - name: chat
+#       targets:
+#         - {provider: ollama, model: llama3.2, input_price: 0, output_price: 0}
