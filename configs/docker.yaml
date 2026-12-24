@@ -1,0 +1,10 @@
+# Used by docker-compose.yml. REDIS_ADDR is set there.
+rate_limit:
+  capacity: 10
+  refill_per_second: 2
+
+routes:
+  - prefix: /api/v1/users
+    target: http://users:8081
+  - prefix: /api/v1/orders
+    target: http://orders:8082

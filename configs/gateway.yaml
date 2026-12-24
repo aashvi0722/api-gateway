@@ -1,0 +1,22 @@
+# Local development. Settings left out use the defaults listed in the README.
+server:
+  listen: ":8080"
+
+redis:
+  addr: "" # Set REDIS_ADDR to share limits between gateway instances.
+  on_failure: local
+
+rate_limit: # Per client IP address.
+  capacity: 10
+  refill_per_second: 2
+
+circuit_breaker: # One per route.
+  max_failures: 3
+  cooldown: 10s
+
+routes:
+  - prefix: /api/v1/users
+    target: http://localhost:8081
+  - prefix: /api/v1/orders
+    target: http://localhost:8082
+    timeout: 10s

@@ -1,14 +1,56 @@
-services:
-  redis:
-    image: redis:7
-    ports:
-      - "6379:6379"
+# Only the gateway is reachable from outside.
+x-hardened: &hardened
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  restart: unless-stopped
 
+services:
   gateway:
-    build: .
+    <<: *hardened
+    build:
+      context: .
+      target: gateway
+    command: ["-config", "/configs/docker.yaml"]
+    environment:
+      REDIS_ADDR: redis:6379
     ports:
       - "8080:8080"
+    networks: [public, private]
     depends_on:
-      - redis
-    environment:
-      - REDIS_ADDR=redis:6379
+      redis: {condition: service_healthy}
+      users: {condition: service_started}
+      orders: {condition: service_started}
+
+  users:
+    <<: *hardened
+    build:
+      context: .
+      target: demo-backend
+    command: ["-name", "users", "-listen", ":8081"]
+    networks: [private]
+
+  orders:
+    <<: *hardened
+    build:
+      context: .
+      target: demo-backend
+    command: ["-name", "orders", "-listen", ":8082"]
+    networks: [private]
+
+  redis:
+    <<: *hardened
+    image: redis:7-alpine
+    user: redis
+    # Rate limits are short-lived, so nothing is written to disk.
+    command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "128mb", "--maxmemory-policy", "volatile-ttl"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      retries: 10
+    networks: [private]
+
+networks:
+  public:
+  private:
+    internal: true
