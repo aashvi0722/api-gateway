@@ -1,0 +1,49 @@
+# A starting point for your own services, using the published image. Copy this file
+# and gateway.yaml into an empty folder, change gateway.yaml, and run:
+#
+#   docker compose up --detach
+#   docker compose run --rm keys create -name my-app -routes "*"
+#
+# On Linux, first run: mkdir -p keys, and add --user "$(id -u)" after --rm.
+x-gateway: &gateway
+  image: ghcr.io/aashvi0722/api-gateway:1
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+
+services:
+  gateway:
+    <<: *gateway
+    command: ["-config", "/etc/gateway.yaml"]
+    restart: unless-stopped
+    stop_grace_period: 30s
+    environment:
+      REDIS_ADDR: redis:6379
+      OPENAI_API_KEY: # Taken from a file named .env next to this one.
+    volumes:
+      - ./gateway.yaml:/etc/gateway.yaml:ro
+      - ./keys:/keys:ro
+    ports: # Only this computer can connect. Use HTTPS before opening it to others.
+      - "127.0.0.1:8080:8080"
+    extra_hosts: ["host.docker.internal:host-gateway"]
+    depends_on: [redis]
+
+  keys:
+    <<: *gateway
+    entrypoint: ["/gateway", "-config", "/etc/gateway.yaml", "keys"]
+    environment:
+      OPENAI_API_KEY:
+    volumes:
+      - ./gateway.yaml:/etc/gateway.yaml:ro
+      - ./keys:/keys
+    profiles: [tools]
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "yes", "--maxmemory", "128mb", "--maxmemory-policy", "volatile-ttl"]
+    restart: unless-stopped
+    volumes:
+      - redis:/data
+
+volumes:
+  redis:

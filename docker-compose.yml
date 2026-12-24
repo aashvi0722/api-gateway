@@ -26,6 +26,15 @@ x-demo-ai: &demo-ai
     DEMO_AI_KEY: not-a-real-secret
   networks: [private]
 
+# The gateway and its key tool share one image, so that they are always the same
+# version.
+x-gateway: &gateway
+  <<: *hardened
+  image: api-gateway:local
+  build:
+    context: .
+    target: gateway
+
 services:
   load-balancer:
     <<: *hardened
@@ -39,11 +48,9 @@ services:
     depends_on: [gateway]
 
   gateway:
-    <<: *hardened
-    build:
-      context: .
-      target: gateway
+    <<: *gateway
     command: ["-config", "/configs/docker.yaml"]
+    stop_grace_period: 30s # Lets running requests finish.
     environment:
       REDIS_ADDR: redis:6379
       DEMO_AI_KEY: not-a-real-secret
@@ -59,11 +66,8 @@ services:
 
   # Manages API keys: docker compose run --rm keys list
   keys:
-    <<: *hardened
+    <<: *gateway
     restart: "no"
-    build:
-      context: .
-      target: gateway
     entrypoint: ["/gateway", "-config", "/configs/docker.yaml", "keys"]
     environment:
       DEMO_AI_KEY: not-a-real-secret

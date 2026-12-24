@@ -1,0 +1,46 @@
+# The Docker demo with a real AI. See "Try a real AI for free" in the README.
+server:
+  trusted_proxies: [10.213.7.0/24] # The network shared with the load balancer.
+
+auth:
+  keys_file: /keys/keys.yaml
+
+rate_limit:
+  capacity: 10
+  refill_per_second: 2
+
+metrics:
+  listen: ":9091" # Not published outside the containers.
+
+routes:
+  - prefix: /api/v1/users
+    targets:
+      - http://users-1:8081
+      - http://users-2:8081
+    health_check:
+      path: /healthz
+      interval: 3s
+  - prefix: /api/v1/orders
+    target: http://orders:8081
+    health_check:
+      path: /healthz
+      interval: 3s
+
+ai: # Offers /v1/chat/completions, like OpenAI.
+  default_budget: # For API keys without a budget of their own.
+    tokens: 100000
+    period: day
+  max_output_tokens: 1000
+
+  providers:
+    - name: ollama
+      base_url: http://host.docker.internal:11434/v1
+    - name: demo-1 # Not a real AI. It answers when Ollama is not running.
+      base_url: http://ai-1:8084/v1
+      api_key_env: DEMO_AI_KEY
+
+  models:
+    - name: demo
+      targets:
+        - {provider: ollama, model: "llama3.2:1b", input_price: 0, output_price: 0}
+        - {provider: demo-1, model: demo-large, input_price: 2.50, output_price: 10.00}

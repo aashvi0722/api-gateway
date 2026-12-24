@@ -61,6 +61,13 @@ func TestKeyLifecycle(t *testing.T) {
 	}
 }
 
+func TestVersionNeedsNoConfig(t *testing.T) {
+	var out bytes.Buffer
+	if err := run(context.Background(), []string{"-config", "missing", "-version"}, noEnv, &out, io.Discard); err != nil || out.String() != "dev\n" {
+		t.Errorf("got %q, %v", out.String(), err)
+	}
+}
+
 func TestKeyCommandsRejectMistakes(t *testing.T) {
 	configPath, keysPath := writeConfig(t)
 	for name, args := range map[string][]string{

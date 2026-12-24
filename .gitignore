@@ -4,3 +4,5 @@
 *.out
 *.pem
 *.key
+/dist/
+/release-notes.md

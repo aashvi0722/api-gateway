@@ -1,0 +1,5 @@
+# Adds a real AI to the demo:
+#   docker compose -f docker-compose.yml -f examples/ollama.yml up --build --detach
+services:
+  gateway:
+    command: ["-config", "/configs/ollama.yaml"]

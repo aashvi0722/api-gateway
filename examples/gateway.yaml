@@ -1,0 +1,27 @@
+# Every setting is explained in the README.
+auth:
+  keys_file: /keys/keys.yaml
+
+rate_limit:
+  capacity: 20
+  refill_per_second: 5
+
+routes:
+  - prefix: /api
+    target: http://host.docker.internal:3000 # A service on this computer.
+
+ai:
+  default_budget:
+    tokens: 100000
+    period: day
+  providers:
+    - name: ollama
+      base_url: http://host.docker.internal:11434/v1
+    # - name: openai # Put OPENAI_API_KEY=... in a file named .env
+    #   base_url: https://api.openai.com/v1
+    #   api_key_env: OPENAI_API_KEY
+    #   output_limit_field: max_completion_tokens
+  models:
+    - name: chat
+      targets: # Prices are in US dollars per million tokens.
+        - {provider: ollama, model: "llama3.2:1b", input_price: 0, output_price: 0}
