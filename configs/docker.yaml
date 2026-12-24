@@ -1,4 +1,7 @@
 # Used by docker-compose.yml. REDIS_ADDR is set there.
+server:
+  trusted_proxies: [10.213.7.0/24] # The network shared with the load balancer.
+
 auth:
   keys_file: /keys/keys.yaml
 
@@ -6,8 +9,19 @@ rate_limit:
   capacity: 10
   refill_per_second: 2
 
+metrics:
+  listen: ":9091" # Not published outside the containers.
+
 routes:
   - prefix: /api/v1/users
-    target: http://users:8081
+    targets:
+      - http://users-1:8081
+      - http://users-2:8081
+    health_check:
+      path: /healthz
+      interval: 3s
   - prefix: /api/v1/orders
-    target: http://orders:8082
+    target: http://orders:8081
+    health_check:
+      path: /healthz
+      interval: 3s

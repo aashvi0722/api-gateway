@@ -21,6 +21,7 @@ import (
 
 	"github.com/aashvi0722/api-gateway/internal/apikey"
 	"github.com/aashvi0722/api-gateway/internal/config"
+	"github.com/aashvi0722/api-gateway/internal/metrics"
 	"github.com/aashvi0722/api-gateway/internal/ratelimit"
 )
 
@@ -56,12 +57,13 @@ func start(t *testing.T, backend http.Handler, o options) (*httptest.Server, *Ga
 	if o.log == nil {
 		o.log = io.Discard
 	}
+	retries := 1
 	g := New(config.Config{
 		Server:         config.Server{MaxBodyBytes: 1024, TrustedProxies: o.trusted},
 		RateLimit:      ratelimit.Limit{Capacity: o.capacity, RefillPerSecond: 0.001},
 		CircuitBreaker: config.CircuitBreaker{MaxFailures: 3, Cooldown: o.cooldown},
-		Routes:         []config.Route{{Prefix: "/api", URL: target, Timeout: o.timeout, Public: o.keys == nil}},
-	}, o.keys, o.limiter, slog.New(slog.NewJSONHandler(o.log, nil)))
+		Routes:         []config.Route{{Prefix: "/api", URLs: []*url.URL{target}, Retries: &retries, Timeout: o.timeout, Public: o.keys == nil}},
+	}, o.keys, o.limiter, metrics.NewGateway(), slog.New(slog.NewJSONHandler(o.log, nil)))
 	server := httptest.NewServer(g)
 	t.Cleanup(server.Close)
 	return server, g
@@ -378,16 +380,44 @@ func TestReadinessFailsWhileDraining(t *testing.T) {
 	wantStatus(t, resp, 200)
 }
 
+func TestMetricsDescribeTraffic(t *testing.T) {
+	server, g := start(t, status(200), options{capacity: 2})
+	for range 3 {
+		do(t, "GET", server.URL+"/api", nil)
+	}
+	do(t, "GET", server.URL+"/healthz", nil)
+	do(t, "GET", server.URL+"/no-such-route-"+strings.Repeat("x", 50), nil)
+	server.Close() // Waits until all requests have been counted.
+
+	rec := httptest.NewRecorder()
+	g.metrics.ServeHTTP(rec, httptest.NewRequest("GET", "/metrics", nil))
+	for _, want := range []string{
+		`gateway_requests_total{route="/api",client="",status="200"} 2`,
+		`gateway_requests_total{route="/api",client="",status="429"} 1`,
+		`gateway_request_duration_seconds_count{route="/api"} 3`,
+		`gateway_requests_in_flight 0`,
+		`,result="success"} 2`,
+	} {
+		if !strings.Contains(rec.Body.String(), want+"\n") {
+			t.Errorf("missing %s in:\n%s", want, rec.Body)
+		}
+	}
+	if strings.Contains(rec.Body.String(), "no-such-route") || strings.Contains(rec.Body.String(), `route=""`) {
+		t.Error("requests outside any route were counted")
+	}
+}
+
 func BenchmarkPipeline(b *testing.B) {
 	upstream := httptest.NewServer(status(200))
 	defer upstream.Close()
 	target, _ := url.Parse(upstream.URL)
+	retries := 1
 	g := New(config.Config{
 		Server:         config.Server{MaxBodyBytes: 1024},
 		RateLimit:      ratelimit.Limit{Capacity: 1e6, RefillPerSecond: 1e6},
 		CircuitBreaker: config.CircuitBreaker{MaxFailures: 3, Cooldown: time.Second},
-		Routes:         []config.Route{{Prefix: "/api", URL: target, Timeout: time.Second, Public: true}},
-	}, nil, ratelimit.NewMemory(), slog.New(slog.DiscardHandler))
+		Routes:         []config.Route{{Prefix: "/api", URLs: []*url.URL{target}, Retries: &retries, Timeout: time.Second, Public: true}},
+	}, nil, ratelimit.NewMemory(), metrics.NewGateway(), slog.New(slog.DiscardHandler))
 	b.ReportAllocs()
 	for b.Loop() {
 		g.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/api", nil))

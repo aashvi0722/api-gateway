@@ -22,6 +22,7 @@ import (
 	"github.com/aashvi0722/api-gateway/internal/breaker"
 	"github.com/aashvi0722/api-gateway/internal/config"
 	"github.com/aashvi0722/api-gateway/internal/gateway"
+	"github.com/aashvi0722/api-gateway/internal/metrics"
 	"github.com/aashvi0722/api-gateway/internal/ratelimit"
 	"github.com/aashvi0722/api-gateway/internal/reload"
 )
@@ -85,9 +86,19 @@ func run(ctx context.Context, args []string, getenv func(string) string, out, me
 	if err != nil {
 		return err
 	}
-	limiter, closeLimiter := newLimiter(ctx, cfg, log)
+
+	m := metrics.NewGateway()
+	limiter, closeLimiter := newLimiter(ctx, cfg, m, log)
 	defer closeLimiter()
-	return serve(ctx, cfg.Server, gateway.New(cfg, keys, limiter, log), log)
+
+	g := gateway.New(cfg, keys, limiter, m, log)
+	g.CheckBackends(ctx)
+	stopMetrics, err := serveMetrics(cfg.Metrics.Listen, m, log)
+	if err != nil {
+		return err
+	}
+	defer stopMetrics()
+	return serve(ctx, cfg.Server, g, log)
 }
 
 // loadKeys reads the key file and keeps following its changes.
@@ -109,7 +120,7 @@ func loadKeys(ctx context.Context, path string, log *slog.Logger) (*apikey.Store
 }
 
 // newLimiter uses Redis when it is configured and local memory otherwise.
-func newLimiter(ctx context.Context, cfg config.Config, log *slog.Logger) (ratelimit.Limiter, func()) {
+func newLimiter(ctx context.Context, cfg config.Config, m *metrics.Gateway, log *slog.Logger) (ratelimit.Limiter, func()) {
 	local := ratelimit.NewMemory()
 	if cfg.Redis.Addr == "" {
 		log.Warn("redis is not configured, rate limits apply to this instance only")
@@ -141,7 +152,36 @@ func newLimiter(ctx context.Context, cfg config.Config, log *slog.Logger) (ratel
 		})
 	shared := ratelimit.NewRedis(client, cfg.Redis.Timeout)
 	policy := ratelimit.FailurePolicy(cfg.Redis.OnFailure)
-	return ratelimit.NewFailover(shared, local, policy, b), func() { _ = client.Close() }
+	limiter := ratelimit.NewFailover(shared, local, policy, b)
+	m.NewGauge("gateway_redis_up", "1 if rate limits are shared through Redis, otherwise 0.", nil,
+		func(emit func(float64, ...string)) { emit(metrics.Bool(limiter.Shared())) })
+	return limiter, func() { _ = client.Close() }
+}
+
+// serveMetrics starts a separate server, if an address is configured. It stays up
+// while the gateway drains, so that the last requests are counted.
+func serveMetrics(listen string, m *metrics.Gateway, log *slog.Logger) (stop func(), err error) {
+	if listen == "" {
+		return func() {}, nil
+	}
+	listener, err := net.Listen("tcp", listen)
+	if err != nil {
+		return nil, fmt.Errorf("metrics: %w", err)
+	}
+	mux := http.NewServeMux()
+	mux.Handle("GET /metrics", m)
+	server := &http.Server{
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+		WriteTimeout:      10 * time.Second,
+	}
+	go func() {
+		if err := server.Serve(listener); !errors.Is(err, http.ErrServerClosed) {
+			log.Error("the metrics server stopped", "error", err)
+		}
+	}()
+	log.Info("metrics started", "address", listener.Addr().String())
+	return func() { _ = server.Close() }, nil
 }
 
 // serve runs until ctx is cancelled, then lets active requests finish.

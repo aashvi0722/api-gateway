@@ -1,0 +1,10 @@
+global:
+  scrape_interval: 5s
+
+scrape_configs:
+  - job_name: gateway
+    dns_sd_configs: # Finds every gateway container.
+      - names: [gateway]
+        type: A
+        port: 9091
+        refresh_interval: 5s

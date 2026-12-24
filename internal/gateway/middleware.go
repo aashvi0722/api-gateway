@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"regexp"
 	"runtime/debug"
+	"strconv"
 	"time"
 )
 
@@ -17,7 +18,7 @@ func infoFrom(r *http.Request) *requestInfo {
 
 var validRequestID = regexp.MustCompile(`^[A-Za-z0-9_-]{8,64}$`)
 
-// observe identifies each request and logs it once it is finished.
+// observe identifies each request, then measures and logs it once it is finished.
 func (g *Gateway) observe(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		info := &requestInfo{
@@ -32,8 +33,15 @@ func (g *Gateway) observe(next http.Handler) http.Handler {
 		w.Header().Set("X-Request-ID", info.id)
 		rec := &recorder{ResponseWriter: w}
 
-		// Deferred, so that aborted requests are logged as well.
+		g.active.Add(1)
+		// Deferred, so that aborted requests are counted and logged as well.
 		defer func() {
+			g.active.Add(-1)
+			duration := time.Since(info.start)
+			if info.route != "" {
+				g.metrics.Requests.Inc(info.route, info.key.Name, strconv.Itoa(rec.status))
+				g.metrics.Duration.Observe(duration.Seconds(), info.route)
+			}
 			// The query string is left out because it can contain secrets.
 			g.log.Info("request",
 				"request_id", info.id,
@@ -42,7 +50,7 @@ func (g *Gateway) observe(next http.Handler) http.Handler {
 				"route", info.route,
 				"status", rec.status,
 				"bytes", rec.bytes,
-				"duration_ms", float64(time.Since(info.start).Microseconds())/1000,
+				"duration_ms", float64(duration.Microseconds())/1000,
 				"client_ip", info.client.String(),
 				"client", info.key.Name,
 				"key_id", info.key.ID,

@@ -13,13 +13,19 @@ rate_limit: # For API keys without their own limit, and per address on public ro
   capacity: 10
   refill_per_second: 2
 
-circuit_breaker: # One per route.
+circuit_breaker: # One per backend.
   max_failures: 3
   cooldown: 10s
 
+metrics:
+  listen: 127.0.0.1:9091 # Open http://localhost:9091/metrics to see them.
+
 routes:
   - prefix: /api/v1/users
-    target: http://localhost:8081
+    targets: # Add more addresses here to spread the load.
+      - http://localhost:8081
+    health_check:
+      path: /healthz
   - prefix: /api/v1/orders
     target: http://localhost:8082
     timeout: 10s
