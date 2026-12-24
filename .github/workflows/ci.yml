@@ -35,6 +35,12 @@ jobs:
       - run: docker compose up --build --detach
       - name: Smoke test
         run: |
+          url=http://localhost:8080/api/v1/users/7
+          docker compose build keys
+          key=$(docker compose run --rm -T --user "$(id -u)" keys create -name ci -routes '*')
+          echo "::add-mask::$key"
+          sleep 6 # The running gateway picks up new keys within 5 seconds.
           curl --fail --silent --show-error --retry 10 --retry-delay 1 --retry-all-errors \
-            http://localhost:8080/api/v1/users/7
+            -H "Authorization: Bearer $key" "$url"
+          test "$(curl --silent --output /dev/null --write-out '%{http_code}' "$url")" = 401
           if docker compose logs gateway | grep 'redis is not reachable'; then exit 1; fi

@@ -15,9 +15,21 @@ var ErrUnavailable = errors.New("rate limiter unavailable")
 // Limit describes a token bucket.
 type Limit struct {
 	// Capacity is the largest burst allowed.
-	Capacity int
+	Capacity int `yaml:"capacity"`
 	// RefillPerSecond is the sustained request rate.
-	RefillPerSecond float64
+	RefillPerSecond float64 `yaml:"refill_per_second"`
+}
+
+// Validate keeps limits within a range that is useful and cannot overflow.
+func (l Limit) Validate() error {
+	if l.Capacity < 1 || l.Capacity > 1e6 {
+		return errors.New("capacity must be between 1 and 1000000")
+	}
+	// Written this way round so that NaN is refused as well.
+	if !(l.RefillPerSecond >= 0.001 && l.RefillPerSecond <= 1e6) {
+		return errors.New("refill_per_second must be between 0.001 and 1000000")
+	}
+	return nil
 }
 
 // Decision is the result of a rate limit check.
@@ -30,7 +42,7 @@ type Decision struct {
 
 // Limiter decides whether the client identified by key may proceed.
 type Limiter interface {
-	Allow(ctx context.Context, key string) (Decision, error)
+	Allow(ctx context.Context, key string, limit Limit) (Decision, error)
 }
 
 // timeToFull is how long an empty bucket takes to refill. After that long

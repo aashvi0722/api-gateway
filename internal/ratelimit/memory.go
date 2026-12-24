@@ -8,14 +8,13 @@ import (
 )
 
 const (
-	defaultMaxKeys   = 100_000
-	minSweepInterval = time.Minute
-	evictionSample   = 8
+	defaultMaxKeys = 100_000
+	sweepInterval  = time.Minute
+	evictionSample = 8
 )
 
 // Memory is a Limiter for a single gateway instance. Its memory use is bounded.
 type Memory struct {
-	limit   Limit
 	maxKeys int
 
 	mu        sync.Mutex
@@ -26,12 +25,13 @@ type Memory struct {
 type bucket struct {
 	tokens  float64
 	updated time.Time
+	// fullAt is when the bucket will have refilled and can be forgotten.
+	fullAt time.Time
 }
 
 // NewMemory returns an in-memory limiter.
-func NewMemory(limit Limit) *Memory {
+func NewMemory() *Memory {
 	return &Memory{
-		limit:     limit,
 		maxKeys:   defaultMaxKeys,
 		buckets:   make(map[string]bucket),
 		lastSweep: time.Now(),
@@ -39,7 +39,7 @@ func NewMemory(limit Limit) *Memory {
 }
 
 // Allow never returns an error.
-func (m *Memory) Allow(_ context.Context, key string) (Decision, error) {
+func (m *Memory) Allow(_ context.Context, key string, limit Limit) (Decision, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -51,18 +51,19 @@ func (m *Memory) Allow(_ context.Context, key string) (Decision, error) {
 		if len(m.buckets) >= m.maxKeys {
 			m.evictOne()
 		}
-		b = bucket{tokens: float64(m.limit.Capacity), updated: now}
+		b = bucket{tokens: float64(limit.Capacity), updated: now}
 	}
-	refill := now.Sub(b.updated).Seconds() * m.limit.RefillPerSecond
-	b.tokens = math.Min(float64(m.limit.Capacity), b.tokens+refill)
+	refill := now.Sub(b.updated).Seconds() * limit.RefillPerSecond
+	b.tokens = math.Min(float64(limit.Capacity), b.tokens+refill)
 	b.updated = now
+	b.fullAt = now.Add(limit.timeToFull())
 
 	var d Decision
 	if b.tokens >= 1 {
 		b.tokens--
 		d = Decision{Allowed: true, Remaining: int(b.tokens)}
 	} else {
-		d = Decision{RetryAfter: seconds((1 - b.tokens) / m.limit.RefillPerSecond)}
+		d = Decision{RetryAfter: seconds((1 - b.tokens) / limit.RefillPerSecond)}
 	}
 	m.buckets[key] = b
 	return d, nil
@@ -70,13 +71,12 @@ func (m *Memory) Allow(_ context.Context, key string) (Decision, error) {
 
 // sweep forgets buckets that have had time to refill completely.
 func (m *Memory) sweep(now time.Time) {
-	ttl := m.limit.timeToFull()
-	if now.Sub(m.lastSweep) < max(ttl, minSweepInterval) {
+	if now.Sub(m.lastSweep) < sweepInterval {
 		return
 	}
 	m.lastSweep = now
 	for key, b := range m.buckets {
-		if now.Sub(b.updated) >= ttl {
+		if !now.Before(b.fullAt) {
 			delete(m.buckets, key)
 		}
 	}

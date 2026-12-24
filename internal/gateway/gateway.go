@@ -1,6 +1,6 @@
 // Package gateway is the HTTP pipeline every request passes through:
-// request ID, logging, panic recovery, routing, rate limiting, then a proxy
-// protected by a circuit breaker.
+// request ID, logging, panic recovery, routing, API key check, rate limiting, then
+// a proxy protected by a circuit breaker.
 package gateway
 
 import (
@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/aashvi0722/api-gateway/internal/apikey"
 	"github.com/aashvi0722/api-gateway/internal/breaker"
 	"github.com/aashvi0722/api-gateway/internal/clientip"
 	"github.com/aashvi0722/api-gateway/internal/config"
@@ -23,8 +24,9 @@ import (
 type Gateway struct {
 	handler      http.Handler
 	routes       []*route
+	keys         *apikey.Store
 	limiter      ratelimit.Limiter
-	capacity     string
+	defaultLimit ratelimit.Limit
 	clients      *clientip.Resolver
 	maxBodyBytes int64
 	log          *slog.Logger
@@ -32,10 +34,11 @@ type Gateway struct {
 }
 
 // New builds the pipeline from a validated configuration.
-func New(cfg config.Config, limiter ratelimit.Limiter, log *slog.Logger) *Gateway {
+func New(cfg config.Config, keys *apikey.Store, limiter ratelimit.Limiter, log *slog.Logger) *Gateway {
 	g := &Gateway{
+		keys:         keys,
 		limiter:      limiter,
-		capacity:     strconv.Itoa(cfg.RateLimit.Capacity),
+		defaultLimit: cfg.RateLimit,
 		clients:      clientip.NewResolver(cfg.Server.TrustedProxies),
 		maxBodyBytes: cfg.Server.MaxBodyBytes,
 		log:          log,
@@ -45,7 +48,7 @@ func New(cfg config.Config, limiter ratelimit.Limiter, log *slog.Logger) *Gatewa
 			func(from, to breaker.State) {
 				log.Warn("circuit breaker changed state", "route", rc.Prefix, "from", from, "to", to)
 			})
-		g.routes = append(g.routes, &route{prefix: rc.Prefix, handler: newProxy(rc, b, log)})
+		g.routes = append(g.routes, &route{prefix: rc.Prefix, public: rc.Public, handler: newProxy(rc, b, log)})
 	}
 	sortRoutes(g.routes)
 
@@ -88,7 +91,7 @@ func (g *Gateway) dispatch(w http.ResponseWriter, r *http.Request) {
 	}
 	infoFrom(r).route = route.prefix
 
-	if !g.allow(w, r) {
+	if !g.admit(w, r, route) {
 		return
 	}
 	if r.ContentLength > g.maxBodyBytes {
@@ -101,9 +104,9 @@ func (g *Gateway) dispatch(w http.ResponseWriter, r *http.Request) {
 	route.handler.ServeHTTP(w, r)
 }
 
-// allow applies the rate limit and answers the request itself when it is over.
-func (g *Gateway) allow(w http.ResponseWriter, r *http.Request) bool {
-	decision, err := g.limiter.Allow(r.Context(), clientip.Key(infoFrom(r).client))
+// allow applies a rate limit and answers the request itself when it is over.
+func (g *Gateway) allow(w http.ResponseWriter, r *http.Request, key string, limit ratelimit.Limit) bool {
+	decision, err := g.limiter.Allow(r.Context(), key, limit)
 	if err != nil {
 		if !errors.Is(err, ratelimit.ErrUnavailable) {
 			g.log.Error("rate limit check failed", "error", err)
@@ -111,7 +114,7 @@ func (g *Gateway) allow(w http.ResponseWriter, r *http.Request) bool {
 		writeError(w, r, http.StatusServiceUnavailable, "limiter_unavailable", "The service is temporarily unavailable.")
 		return false
 	}
-	w.Header().Set("X-RateLimit-Limit", g.capacity)
+	w.Header().Set("X-RateLimit-Limit", strconv.Itoa(limit.Capacity))
 	w.Header().Set("X-RateLimit-Remaining", strconv.Itoa(decision.Remaining))
 	if !decision.Allowed {
 		w.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(decision.RetryAfter.Seconds()))))
@@ -127,5 +130,6 @@ type requestInfo struct {
 	client netip.Addr
 	proto  string
 	route  string
+	key    apikey.Key // Empty on public routes.
 	start  time.Time
 }

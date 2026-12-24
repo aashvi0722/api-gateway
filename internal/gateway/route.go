@@ -9,6 +9,7 @@ import (
 
 type route struct {
 	prefix  string
+	public  bool
 	handler http.Handler
 }
 

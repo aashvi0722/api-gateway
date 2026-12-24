@@ -17,5 +17,5 @@ run: build
 demo:
 	docker compose up --build
 
-load:
-	k6 run loadtest/loadtest.js
+load: # make load API_KEY=gw_...
+	k6 run -e API_KEY=$(API_KEY) loadtest/loadtest.js

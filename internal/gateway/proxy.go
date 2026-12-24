@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httputil"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -27,15 +28,26 @@ const (
 
 // identityHeaders are ones backends tend to trust. Clients must not be able to
 // set them.
-var identityHeaders = []string{"X-User-ID", "X-Real-IP"}
+var identityHeaders = []string{"X-User-ID", "X-Real-IP", clientHeader}
 
 func newProxy(rc config.Route, b *breaker.Breaker, log *slog.Logger) http.Handler {
 	return &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			info := infoFrom(pr.In)
 			pr.SetURL(rc.URL)
+			removeAPIKey(pr.Out.Header)
 			for _, name := range identityHeaders {
 				pr.Out.Header.Del(name)
+			}
+			for name := range pr.Out.Header {
+				// Many frameworks read X_User_ID as X-User-ID, which would get
+				// around the checks above. nginx drops these as well.
+				if strings.Contains(name, "_") {
+					delete(pr.Out.Header, name)
+				}
+			}
+			if info.key.Name != "" {
+				pr.Out.Header.Set(clientHeader, info.key.Name)
 			}
 			pr.SetXForwarded()
 			pr.Out.Header.Set("X-Forwarded-For", info.client.String())

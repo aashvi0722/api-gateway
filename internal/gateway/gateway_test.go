@@ -19,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aashvi0722/api-gateway/internal/apikey"
 	"github.com/aashvi0722/api-gateway/internal/config"
 	"github.com/aashvi0722/api-gateway/internal/ratelimit"
 )
@@ -29,6 +30,7 @@ type options struct {
 	cooldown time.Duration
 	limiter  ratelimit.Limiter
 	trusted  []netip.Prefix
+	keys     *apikey.Store // Nil makes the route public.
 	log      io.Writer
 }
 
@@ -49,17 +51,17 @@ func start(t *testing.T, backend http.Handler, o options) (*httptest.Server, *Ga
 		o.cooldown = time.Minute
 	}
 	if o.limiter == nil {
-		o.limiter = ratelimit.NewMemory(ratelimit.Limit{Capacity: o.capacity, RefillPerSecond: 0.001})
+		o.limiter = ratelimit.NewMemory()
 	}
 	if o.log == nil {
 		o.log = io.Discard
 	}
 	g := New(config.Config{
 		Server:         config.Server{MaxBodyBytes: 1024, TrustedProxies: o.trusted},
-		RateLimit:      config.RateLimit{Capacity: o.capacity},
+		RateLimit:      ratelimit.Limit{Capacity: o.capacity, RefillPerSecond: 0.001},
 		CircuitBreaker: config.CircuitBreaker{MaxFailures: 3, Cooldown: o.cooldown},
-		Routes:         []config.Route{{Prefix: "/api", URL: target, Timeout: o.timeout}},
-	}, o.limiter, slog.New(slog.NewJSONHandler(o.log, nil)))
+		Routes:         []config.Route{{Prefix: "/api", URL: target, Timeout: o.timeout, Public: o.keys == nil}},
+	}, o.keys, o.limiter, slog.New(slog.NewJSONHandler(o.log, nil)))
 	server := httptest.NewServer(g)
 	t.Cleanup(server.Close)
 	return server, g
@@ -184,10 +186,13 @@ func TestSpoofedHeadersNeverReachBackend(t *testing.T) {
 	server, _ := start(t, http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) { seen <- r.Header }), options{})
 	do(t, "GET", server.URL+"/api", nil,
 		"X-User-ID", "admin", "X-Real-IP", "6.6.6.6", "X-Forwarded-For", "6.6.6.6",
+		"X_User_ID", "admin", "X-Gateway-Client", "admin",
 		"X-Forwarded-Proto", "https", "Connection", "X-Forwarded-For")
 	h := <-seen
-	if h.Get("X-User-ID") != "" || h.Get("X-Real-IP") != "" {
-		t.Errorf("identity headers got through: %v", h)
+	for name := range h {
+		if n := strings.ReplaceAll(strings.ToLower(name), "_", "-"); n == "x-user-id" || n == "x-real-ip" || n == "x-gateway-client" {
+			t.Errorf("identity header %s got through", name)
+		}
 	}
 	if got := h.Values("X-Forwarded-For"); len(got) != 1 || got[0] != "127.0.0.1" {
 		t.Errorf("X-Forwarded-For = %v, want the real address", got)
@@ -205,7 +210,7 @@ func TestLimiterOutageWithDenyPolicy(t *testing.T) {
 
 type brokenLimiter struct{}
 
-func (brokenLimiter) Allow(context.Context, string) (ratelimit.Decision, error) {
+func (brokenLimiter) Allow(context.Context, string, ratelimit.Limit) (ratelimit.Decision, error) {
 	return ratelimit.Decision{}, ratelimit.ErrUnavailable
 }
 
@@ -336,7 +341,7 @@ func TestPanicBecomes500(t *testing.T) {
 
 type panickingLimiter struct{}
 
-func (panickingLimiter) Allow(context.Context, string) (ratelimit.Decision, error) {
+func (panickingLimiter) Allow(context.Context, string, ratelimit.Limit) (ratelimit.Decision, error) {
 	panic("secret detail")
 }
 
@@ -379,9 +384,10 @@ func BenchmarkPipeline(b *testing.B) {
 	target, _ := url.Parse(upstream.URL)
 	g := New(config.Config{
 		Server:         config.Server{MaxBodyBytes: 1024},
+		RateLimit:      ratelimit.Limit{Capacity: 1e6, RefillPerSecond: 1e6},
 		CircuitBreaker: config.CircuitBreaker{MaxFailures: 3, Cooldown: time.Second},
-		Routes:         []config.Route{{Prefix: "/api", URL: target, Timeout: time.Second}},
-	}, ratelimit.NewMemory(ratelimit.Limit{Capacity: 1e6, RefillPerSecond: 1e6}), slog.New(slog.DiscardHandler))
+		Routes:         []config.Route{{Prefix: "/api", URL: target, Timeout: time.Second, Public: true}},
+	}, nil, ratelimit.NewMemory(), slog.New(slog.DiscardHandler))
 	b.ReportAllocs()
 	for b.Loop() {
 		g.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/api", nil))

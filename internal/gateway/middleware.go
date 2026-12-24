@@ -44,6 +44,8 @@ func (g *Gateway) observe(next http.Handler) http.Handler {
 				"bytes", rec.bytes,
 				"duration_ms", float64(time.Since(info.start).Microseconds())/1000,
 				"client_ip", info.client.String(),
+				"client", info.key.Name,
+				"key_id", info.key.ID,
 			)
 		}()
 		next.ServeHTTP(rec, r.WithContext(context.WithValue(r.Context(), infoKey{}, info)))

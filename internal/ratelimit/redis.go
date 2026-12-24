@@ -40,24 +40,23 @@ return {1, math.floor(tokens), 0}
 // Redis is a Limiter whose buckets are shared by every gateway instance.
 type Redis struct {
 	client  redis.Scripter
-	limit   Limit
 	timeout time.Duration
 }
 
 // NewRedis returns a limiter that waits at most timeout for each decision.
-func NewRedis(client redis.Scripter, limit Limit, timeout time.Duration) *Redis {
-	return &Redis{client: client, limit: limit, timeout: timeout}
+func NewRedis(client redis.Scripter, timeout time.Duration) *Redis {
+	return &Redis{client: client, timeout: timeout}
 }
 
-func (r *Redis) Allow(ctx context.Context, key string) (Decision, error) {
+func (r *Redis) Allow(ctx context.Context, key string, limit Limit) (Decision, error) {
 	// A client that disconnects must not look like a Redis failure.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), r.timeout)
 	defer cancel()
 
 	reply, err := tokenBucket.Run(ctx, r.client, []string{keyPrefix + key},
-		r.limit.Capacity,
-		r.limit.RefillPerSecond,
-		r.limit.timeToFull().Milliseconds(),
+		limit.Capacity,
+		limit.RefillPerSecond,
+		limit.timeToFull().Milliseconds(),
 	).Int64Slice()
 	if err != nil {
 		return Decision{}, fmt.Errorf("redis rate limit: %w", err)

@@ -14,6 +14,8 @@ services:
     command: ["-config", "/configs/docker.yaml"]
     environment:
       REDIS_ADDR: redis:6379
+    volumes:
+      - ./keys:/keys:ro
     ports:
       - "8080:8080"
     networks: [public, private]
@@ -21,6 +23,19 @@ services:
       redis: {condition: service_healthy}
       users: {condition: service_started}
       orders: {condition: service_started}
+
+  # Manages API keys: docker compose run --rm keys list
+  keys:
+    <<: *hardened
+    restart: "no"
+    build:
+      context: .
+      target: gateway
+    entrypoint: ["/gateway", "-config", "/configs/docker.yaml", "keys"]
+    volumes:
+      - ./keys:/keys
+    network_mode: none
+    profiles: [tools]
 
   users:
     <<: *hardened

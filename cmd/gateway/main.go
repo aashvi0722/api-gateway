@@ -1,4 +1,4 @@
-// Command gateway runs the API gateway.
+// Command gateway runs the API gateway and manages its API keys.
 package main
 
 import (
@@ -18,28 +18,45 @@ import (
 
 	"github.com/redis/go-redis/v9"
 
+	"github.com/aashvi0722/api-gateway/internal/apikey"
 	"github.com/aashvi0722/api-gateway/internal/breaker"
 	"github.com/aashvi0722/api-gateway/internal/config"
 	"github.com/aashvi0722/api-gateway/internal/gateway"
 	"github.com/aashvi0722/api-gateway/internal/ratelimit"
+	"github.com/aashvi0722/api-gateway/internal/reload"
 )
 
-const maxHeaderBytes = 64 << 10
+const (
+	maxHeaderBytes = 64 << 10
+	reloadInterval = 5 * time.Second
+)
+
+const usage = `Usage:
+  gateway [flags]                    run the gateway
+  gateway [flags] keys create|list|revoke
+
+Flags:
+`
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	if err := run(ctx, os.Args[1:], os.Getenv, os.Stdout); err != nil {
+	if err := run(ctx, os.Args[1:], os.Getenv, os.Stdout, os.Stderr); err != nil {
 		fmt.Fprintln(os.Stderr, "gateway:", err)
 		os.Exit(1)
 	}
 }
 
-func run(ctx context.Context, args []string, getenv func(string) string, out io.Writer) error {
+func run(ctx context.Context, args []string, getenv func(string) string, out, messages io.Writer) error {
 	flags := flag.NewFlagSet("gateway", flag.ContinueOnError)
 	configPath := flags.String("config", "configs/gateway.yaml", "path to the configuration file")
 	validate := flags.Bool("validate", false, "check the configuration and exit")
 	healthcheck := flags.Bool("healthcheck", false, "check a running gateway and exit")
+	flags.SetOutput(messages)
+	flags.Usage = func() {
+		fmt.Fprint(messages, usage)
+		flags.PrintDefaults()
+	}
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
@@ -56,22 +73,44 @@ func run(ctx context.Context, args []string, getenv func(string) string, out io.
 		fmt.Fprintln(out, "configuration is valid")
 		return nil
 	case *healthcheck:
-		return checkHealth(ctx, cfg.Server.Listen)
+		return checkHealth(ctx, cfg.Server)
+	case flags.Arg(0) == "keys":
+		return manageKeys(cfg, flags.Args()[1:], out, messages)
+	case flags.NArg() > 0:
+		return fmt.Errorf("unknown command %q", flags.Arg(0))
 	}
 
 	log := slog.New(slog.NewJSONHandler(out, nil))
+	keys, err := loadKeys(ctx, cfg.Auth.KeysFile, log)
+	if err != nil {
+		return err
+	}
 	limiter, closeLimiter := newLimiter(ctx, cfg, log)
 	defer closeLimiter()
-	return serve(ctx, cfg.Server, gateway.New(cfg, limiter, log), log)
+	return serve(ctx, cfg.Server, gateway.New(cfg, keys, limiter, log), log)
+}
+
+// loadKeys reads the key file and keeps following its changes.
+func loadKeys(ctx context.Context, path string, log *slog.Logger) (*apikey.Store, error) {
+	keys := &apikey.Store{}
+	if path == "" {
+		return keys, nil
+	}
+	watcher := reload.NewWatcher(path)
+	exists, err := keys.LoadInitial(path)
+	if err != nil {
+		return nil, err
+	}
+	if !exists {
+		log.Warn("the key file does not exist yet, so only public routes can be used", "file", path)
+	}
+	go watcher.Run(ctx, reloadInterval, log, func() error { return keys.Load(path) })
+	return keys, nil
 }
 
 // newLimiter uses Redis when it is configured and local memory otherwise.
 func newLimiter(ctx context.Context, cfg config.Config, log *slog.Logger) (ratelimit.Limiter, func()) {
-	limit := ratelimit.Limit{
-		Capacity:        cfg.RateLimit.Capacity,
-		RefillPerSecond: cfg.RateLimit.RefillPerSecond,
-	}
-	local := ratelimit.NewMemory(limit)
+	local := ratelimit.NewMemory()
 	if cfg.Redis.Addr == "" {
 		log.Warn("redis is not configured, rate limits apply to this instance only")
 		return local, func() {}
@@ -100,7 +139,7 @@ func newLimiter(ctx context.Context, cfg config.Config, log *slog.Logger) (ratel
 		func(from, to breaker.State) {
 			log.Warn("redis circuit breaker changed state", "from", from, "to", to)
 		})
-	shared := ratelimit.NewRedis(client, limit, cfg.Redis.Timeout)
+	shared := ratelimit.NewRedis(client, cfg.Redis.Timeout)
 	policy := ratelimit.FailurePolicy(cfg.Redis.OnFailure)
 	return ratelimit.NewFailover(shared, local, policy, b), func() { _ = client.Close() }
 }
@@ -120,10 +159,29 @@ func serve(ctx context.Context, cfg config.Server, g *gateway.Gateway, log *slog
 	if err != nil {
 		return err
 	}
-	log.Info("gateway started", "address", listener.Addr().String())
+	if cfg.TLS.Enabled() {
+		certificate, err := loadCertificate(ctx, cfg.TLS, log)
+		if err != nil {
+			return errors.Join(err, listener.Close())
+		}
+		server.TLSConfig = &tls.Config{
+			MinVersion:     tls.VersionTLS12,
+			GetCertificate: certificate.get,
+		}
+	} else if len(cfg.TrustedProxies) == 0 {
+		log.Warn("HTTPS is off, so API keys can be read on the network. " +
+			"Set server.tls, or put a proxy with HTTPS in front and set server.trusted_proxies")
+	}
+	log.Info("gateway started", "address", listener.Addr().String(), "https", cfg.TLS.Enabled())
 
 	failed := make(chan error, 1)
-	go func() { failed <- server.Serve(listener) }()
+	go func() {
+		if cfg.TLS.Enabled() {
+			failed <- server.ServeTLS(listener, "", "")
+		} else {
+			failed <- server.Serve(listener)
+		}
+	}()
 
 	select {
 	case err := <-failed:
@@ -141,31 +199,5 @@ func serve(ctx context.Context, cfg config.Server, g *gateway.Gateway, log *slog
 		return fmt.Errorf("shutdown: %w", err)
 	}
 	log.Info("gateway stopped")
-	return nil
-}
-
-// checkHealth lets a container without a shell or curl check itself.
-func checkHealth(ctx context.Context, listen string) error {
-	host, port, err := net.SplitHostPort(listen)
-	if err != nil {
-		return err
-	}
-	if ip := net.ParseIP(host); host == "" || (ip != nil && ip.IsUnspecified()) {
-		host = "localhost"
-	}
-	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+net.JoinHostPort(host, port)+"/healthz", nil)
-	if err != nil {
-		return err
-	}
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("unhealthy: %s", resp.Status)
-	}
 	return nil
 }

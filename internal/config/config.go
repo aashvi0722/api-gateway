@@ -14,14 +14,19 @@ import (
 	"time"
 
 	"gopkg.in/yaml.v3"
+
+	"github.com/aashvi0722/api-gateway/internal/ratelimit"
 )
 
 type Config struct {
-	Server         Server         `yaml:"server"`
-	Redis          Redis          `yaml:"redis"`
-	RateLimit      RateLimit      `yaml:"rate_limit"`
-	CircuitBreaker CircuitBreaker `yaml:"circuit_breaker"`
-	Routes         []Route        `yaml:"routes"`
+	Server Server `yaml:"server"`
+	Auth   Auth   `yaml:"auth"`
+	Redis  Redis  `yaml:"redis"`
+	// RateLimit applies to each client address on public routes, and to each
+	// API key that has no limit of its own.
+	RateLimit      ratelimit.Limit `yaml:"rate_limit"`
+	CircuitBreaker CircuitBreaker  `yaml:"circuit_breaker"`
+	Routes         []Route         `yaml:"routes"`
 }
 
 type Server struct {
@@ -34,6 +39,20 @@ type Server struct {
 	DrainDelay        time.Duration  `yaml:"drain_delay"`
 	MaxBodyBytes      int64          `yaml:"max_body_bytes"`
 	TrustedProxies    []netip.Prefix `yaml:"trusted_proxies"`
+	TLS               TLS            `yaml:"tls"`
+}
+
+// TLS turns on HTTPS when both files are set.
+type TLS struct {
+	CertFile string `yaml:"cert_file"`
+	KeyFile  string `yaml:"key_file"`
+}
+
+func (t TLS) Enabled() bool { return t.CertFile != "" }
+
+type Auth struct {
+	// KeysFile is managed with the "gateway keys" command.
+	KeysFile string `yaml:"keys_file"`
 }
 
 // Redis is optional. Without an address, limits are kept in local memory.
@@ -48,11 +67,6 @@ type Redis struct {
 	Password string `yaml:"-"`
 }
 
-type RateLimit struct {
-	Capacity        int     `yaml:"capacity"`
-	RefillPerSecond float64 `yaml:"refill_per_second"`
-}
-
 type CircuitBreaker struct {
 	MaxFailures int           `yaml:"max_failures"`
 	Cooldown    time.Duration `yaml:"cooldown"`
@@ -62,6 +76,8 @@ type Route struct {
 	Prefix  string        `yaml:"prefix"`
 	Target  string        `yaml:"target"`
 	Timeout time.Duration `yaml:"timeout"`
+	// Public routes can be used without an API key.
+	Public bool `yaml:"public"`
 
 	// URL is Target after parsing.
 	URL *url.URL `yaml:"-"`
@@ -81,7 +97,7 @@ func defaults() Config {
 			MaxBodyBytes:      10 << 20,
 		},
 		Redis:          Redis{Timeout: 100 * time.Millisecond, OnFailure: "local"},
-		RateLimit:      RateLimit{Capacity: 10, RefillPerSecond: 2},
+		RateLimit:      ratelimit.Limit{Capacity: 10, RefillPerSecond: 2},
 		CircuitBreaker: CircuitBreaker{MaxFailures: 3, Cooldown: 10 * time.Second},
 	}
 }
@@ -140,13 +156,14 @@ func (c *Config) validate() error {
 		check(d.value > 0, "%s must be greater than zero", d.name)
 	}
 	check(c.Server.DrainDelay >= 0, "server.drain_delay must not be negative")
+	check((c.Server.TLS.CertFile == "") == (c.Server.TLS.KeyFile == ""),
+		"server.tls needs both cert_file and key_file")
 	check(c.Server.MaxBodyBytes > 0, "server.max_body_bytes must be greater than zero")
 	check(c.Redis.OnFailure == "local" || c.Redis.OnFailure == "deny",
 		"redis.on_failure must be local or deny, not %q", c.Redis.OnFailure)
-	check(c.RateLimit.Capacity >= 1 && c.RateLimit.Capacity <= 1e6,
-		"rate_limit.capacity must be between 1 and 1000000")
-	check(c.RateLimit.RefillPerSecond >= 0.001 && c.RateLimit.RefillPerSecond <= 1e6,
-		"rate_limit.refill_per_second must be between 0.001 and 1000000")
+	if err := c.RateLimit.Validate(); err != nil {
+		errs = append(errs, fmt.Errorf("rate_limit: %w", err))
+	}
 	check(c.CircuitBreaker.MaxFailures >= 1, "circuit_breaker.max_failures must be at least 1")
 
 	check(len(c.Routes) > 0, "at least one route is required")
@@ -157,6 +174,8 @@ func (c *Config) validate() error {
 			errs = append(errs, fmt.Errorf("routes[%d]: %w", i, err))
 			continue
 		}
+		check(route.Public || c.Auth.KeysFile != "",
+			"routes[%d]: %q needs auth.keys_file, or public: true to allow everyone", i, route.Prefix)
 		check(!seen[route.Prefix], "routes[%d]: duplicate prefix %q", i, route.Prefix)
 		// Otherwise the server would cut the connection before the route's own
 		// timeout could produce a proper response.
