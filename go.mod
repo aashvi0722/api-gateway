@@ -1,6 +1,6 @@
 module github.com/aashvi0722/api-gateway
 
-go 1.26.4
+go 1.26.12
 
 require (
 	github.com/cespare/xxhash/v2 v2.3.0 // indirect
