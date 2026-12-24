@@ -51,7 +51,13 @@ jobs:
 
           curl --fail --silent --show-error --output /dev/null --retry 30 --retry-delay 2 --retry-all-errors \
             http://localhost:3000/api/dashboards/uid/gateway
-          docker compose exec -T prometheus wget -qO- 'http://localhost:9090/api/v1/query?query=up' | grep -q '"1"'
+
+          # Prometheus needs a while to find the gateways and read their numbers.
+          gateways_found() {
+            docker compose exec -T prometheus wget -qO- 'http://localhost:9090/api/v1/query?query=up' | grep '"1"'
+          }
+          for _ in $(seq 30); do gateways_found && break; sleep 2; done
+          gateways_found
       - name: Show logs
         if: failure()
         run: docker compose logs --tail 50
